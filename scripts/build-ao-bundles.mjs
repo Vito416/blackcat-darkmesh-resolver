@@ -1,7 +1,8 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { basename, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 
-const TARGETS = {
+export const TARGETS = {
   resolver: {
     module: 'ao.resolver.process',
     file: 'ao/resolver/process.lua',
@@ -9,7 +10,7 @@ const TARGETS = {
   }
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const requested = new Set()
   let all = false
   for (let i = 2; i < argv.length; i += 1) {
@@ -113,7 +114,7 @@ function buildTarget(targetName) {
   return { target: targetName, out: target.out, bytes: output.length, modules: modules.length }
 }
 
-function main() {
+export function main() {
   const targets = parseArgs(process.argv)
   const built = targets.map(buildTarget)
   for (const row of built) {
@@ -121,4 +122,6 @@ function main() {
   }
 }
 
-main()
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+  main()
+}
