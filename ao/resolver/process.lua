@@ -1901,6 +1901,38 @@ local function list_tracked_hosts()
   return tracked
 end
 
+local function deny_admission_response(msg, host, node_id, admission_decision, admission_reason, surface, path, method)
+  local request_id = read_request_id(msg)
+  local payload = {
+    schemaVersion = "1.0",
+    requestId = request_id,
+    decision = "deny",
+    reasonCode = admission_reason,
+    mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
+    host = host,
+    nodeId = node_id,
+    cache = build_cache_payload(false, build_proof_payload(host), surface, "miss"),
+    proof = build_proof_payload(host),
+    admission = {
+      decision = admission_decision,
+      reasonCode = admission_reason,
+    },
+  }
+  if path then
+    payload.path = path
+  end
+  if method then
+    payload.method = method
+  end
+  if surface == "route" then
+    payload.routeHint = {
+      actionHint = infer_action_hint(path, method),
+      source = "inferred",
+    }
+  end
+  return codec.ok(with_result_envelope(payload))
+end
+
 local function evaluate_admission(host)
   if type(host) ~= "string" or host == "" then
     return "deny", "DENY_ADMISSION_INVALID_HOST"
@@ -3455,29 +3487,7 @@ function handlers.ResolveRouteForHost(msg)
 
   local admission_decision, admission_reason = evaluate_admission(host)
   if admission_decision == "deny" then
-    local request_id = read_request_id(msg)
-    local payload = {
-      schemaVersion = "1.0",
-      requestId = request_id,
-      decision = "deny",
-      reasonCode = admission_reason,
-      mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
-      host = host,
-      path = path,
-      method = method,
-      nodeId = node_id,
-      routeHint = {
-        actionHint = infer_action_hint(path, method),
-        source = "inferred",
-      },
-      cache = build_cache_payload(false, build_proof_payload(host), "route", "miss"),
-      proof = build_proof_payload(host),
-      admission = {
-        decision = admission_decision,
-        reasonCode = admission_reason,
-      },
-    }
-    return codec.ok(with_result_envelope(payload))
+    return deny_admission_response(msg, host, node_id, admission_decision, admission_reason, "route", path, method)
   end
 
   local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
@@ -3599,23 +3609,7 @@ function handlers.ResolveHostForNode(msg)
 
   local admission_decision, admission_reason = evaluate_admission(host)
   if admission_decision == "deny" then
-    local request_id = read_request_id(msg)
-    local payload = {
-      schemaVersion = "1.0",
-      requestId = request_id,
-      decision = "deny",
-      reasonCode = admission_reason,
-      mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
-      host = host,
-      nodeId = node_id,
-      cache = build_cache_payload(false, build_proof_payload(host), "host", "miss"),
-      proof = build_proof_payload(host),
-      admission = {
-        decision = admission_decision,
-        reasonCode = admission_reason,
-      },
-    }
-    return codec.ok(with_result_envelope(payload))
+    return deny_admission_response(msg, host, node_id, admission_decision, admission_reason, "host")
   end
 
   local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
