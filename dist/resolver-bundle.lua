@@ -1178,6 +1178,107 @@ local function require_timestamp(msg)
   return true
 end
 
+local function verify_public_key_signature(sig, target)
+  if ed25519_ok and ed25519.verify then
+    local pub = assert(io.open(SIG_PUBLIC, "rb")):read "*a"
+    local raw_sig = ed25519.fromhex and ed25519.fromhex(sig) or sig
+    if raw_sig and ed25519.verify(raw_sig, target, pub) then
+      return true
+    end
+  end
+  if sodium_ok and sodium.crypto_sign_verify_detached then
+    local pub = assert(io.open(SIG_PUBLIC, "rb")):read "*a"
+    local raw_sig
+    if sodium.from_hex then
+      raw_sig = sodium.from_hex(sig)
+    else
+      local bytes = {}
+      for byte in sig:gmatch "%x%x" do
+        bytes[#bytes + 1] = string.char(tonumber(byte, 16))
+      end
+      raw_sig = table.concat(bytes)
+    end
+    if raw_sig and sodium.crypto_sign_verify_detached(raw_sig, target, pub) then
+      return true
+    end
+  end
+  if openssl_ok and openssl.pkey and openssl.hex then
+    local pub_pem = assert(io.open(SIG_PUBLIC, "r")):read "*a"
+    local pkey = openssl.pkey.read(pub_pem, true, "public")
+    local raw_sig = openssl.hex(sig)
+    local ok, _ = pkey:verify(raw_sig, target, "NONE")
+    if ok then
+      return true
+    end
+  end
+  if SHELL_FALLBACK then
+    local tmp = os.tmpname()
+    local f = io.open(tmp, "w")
+    if f then
+      f:write(target)
+      f:close()
+    end
+    local cmd = string.format(
+      "openssl pkeyutl -verify -pubin -inkey %q -rawin -in %q -sigfile %q 2>/dev/null",
+      SIG_PUBLIC,
+      tmp,
+      tmp .. ".sig"
+    )
+    local sf = io.open(tmp .. ".sig", "w")
+    if sf then
+      sf:write(sig)
+      sf:close()
+    end
+    local ok = os.execute(cmd)
+    os.remove(tmp)
+    os.remove(tmp .. ".sig")
+    if ok == true or ok == 0 then
+      return true
+    end
+  end
+  return false, "bad_signature"
+end
+
+local function verify_hmac_signature(sig, target)
+  if not SIG_SECRET then
+    return not REQUIRE_SIGNATURE, REQUIRE_SIGNATURE and "missing_signature_secret" or nil
+  end
+  local function canonical_key(secret)
+    if not secret then
+      return nil
+    end
+    if #secret == 32 then
+      return secret
+    end
+    if #secret > 32 then
+      return secret:sub(1, 32)
+    end
+    return secret .. string.rep("\0", 32 - #secret)
+  end
+  if openssl_ok and openssl.hmac then
+    local raw = openssl.hmac.digest("sha256", target, SIG_SECRET, true)
+    if not raw then
+      return false, "sig_verify_failed"
+    end
+    local hex = hex_encode(raw)
+    if hex:lower() ~= tostring(sig):lower() then
+      return false, "bad_signature"
+    end
+    return true
+  elseif sodium_ok and sodium.crypto_auth then
+    local key = canonical_key(SIG_SECRET)
+    local tag = sodium.crypto_auth(target, key)
+    local hex = hex_encode(tag)
+    if hex:lower() ~= tostring(sig):lower() then
+      return false, "bad_signature"
+    end
+    return true
+  else
+    -- Fail closed when signature verification is required but no crypto backend is available.
+    return false, "sig_backend_missing"
+  end
+end
+
 function Auth.require_signature(msg)
   local sig = msg.Signature or msg.signature or msg["Signature-Ref"]
   if not sig then
@@ -1190,102 +1291,9 @@ function Auth.require_signature(msg)
   local target = canonical_payload(msg)
 
   if SIG_TYPE == "ed25519" and SIG_PUBLIC then
-    if ed25519_ok and ed25519.verify then
-      local pub = assert(io.open(SIG_PUBLIC, "rb")):read "*a"
-      local raw_sig = ed25519.fromhex and ed25519.fromhex(sig) or sig
-      if raw_sig and ed25519.verify(raw_sig, target, pub) then
-        return true
-      end
-    end
-    if sodium_ok and sodium.crypto_sign_verify_detached then
-      local pub = assert(io.open(SIG_PUBLIC, "rb")):read "*a"
-      local raw_sig
-      if sodium.from_hex then
-        raw_sig = sodium.from_hex(sig)
-      else
-        local bytes = {}
-        for byte in sig:gmatch "%x%x" do
-          bytes[#bytes + 1] = string.char(tonumber(byte, 16))
-        end
-        raw_sig = table.concat(bytes)
-      end
-      if raw_sig and sodium.crypto_sign_verify_detached(raw_sig, target, pub) then
-        return true
-      end
-    end
-    if openssl_ok and openssl.pkey and openssl.hex then
-      local pub_pem = assert(io.open(SIG_PUBLIC, "r")):read "*a"
-      local pkey = openssl.pkey.read(pub_pem, true, "public")
-      local raw_sig = openssl.hex(sig)
-      local ok, _ = pkey:verify(raw_sig, target, "NONE")
-      if ok then
-        return true
-      end
-    end
-    if SHELL_FALLBACK then
-      local tmp = os.tmpname()
-      local f = io.open(tmp, "w")
-      if f then
-        f:write(target)
-        f:close()
-      end
-      local cmd = string.format(
-        "openssl pkeyutl -verify -pubin -inkey %q -rawin -in %q -sigfile %q 2>/dev/null",
-        SIG_PUBLIC,
-        tmp,
-        tmp .. ".sig"
-      )
-      local sf = io.open(tmp .. ".sig", "w")
-      if sf then
-        sf:write(sig)
-        sf:close()
-      end
-      local ok = os.execute(cmd)
-      os.remove(tmp)
-      os.remove(tmp .. ".sig")
-      if ok == true or ok == 0 then
-        return true
-      end
-    end
-    return false, "bad_signature"
+    return verify_public_key_signature(sig, target)
   else
-    if not SIG_SECRET then
-      return not REQUIRE_SIGNATURE, REQUIRE_SIGNATURE and "missing_signature_secret" or nil
-    end
-    local function canonical_key(secret)
-      if not secret then
-        return nil
-      end
-      if #secret == 32 then
-        return secret
-      end
-      if #secret > 32 then
-        return secret:sub(1, 32)
-      end
-      return secret .. string.rep("\0", 32 - #secret)
-    end
-    if openssl_ok and openssl.hmac then
-      local raw = openssl.hmac.digest("sha256", target, SIG_SECRET, true)
-      if not raw then
-        return false, "sig_verify_failed"
-      end
-      local hex = hex_encode(raw)
-      if hex:lower() ~= tostring(sig):lower() then
-        return false, "bad_signature"
-      end
-      return true
-    elseif sodium_ok and sodium.crypto_auth then
-      local key = canonical_key(SIG_SECRET)
-      local tag = sodium.crypto_auth(target, key)
-      local hex = hex_encode(tag)
-      if hex:lower() ~= tostring(sig):lower() then
-        return false, "bad_signature"
-      end
-      return true
-    else
-      -- Fail closed when signature verification is required but no crypto backend is available.
-      return false, "sig_backend_missing"
-    end
+    return verify_hmac_signature(sig, target)
   end
 end
 
