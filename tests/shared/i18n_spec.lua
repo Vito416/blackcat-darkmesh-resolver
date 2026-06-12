@@ -1,0 +1,63 @@
+local I18n = require("ao.shared.i18n")
+
+describe("I18n.detect_locale", function()
+  it("should return default locale when path is empty or nil", function()
+    local locale, path = I18n.detect_locale("", {"en", "es"}, "en")
+    assert.are.same("en", locale)
+    assert.are.same("", path)
+
+    locale, path = I18n.detect_locale(nil, {"en", "es"}, "en")
+    assert.are.same("en", locale)
+    assert.are.same("/", path)
+  end)
+
+  it("should return default locale when supported is nil or empty", function()
+    local locale, path = I18n.detect_locale("/es/home", nil, "en")
+    assert.are.same("en", locale)
+    assert.are.same("/es/home", path)
+
+    locale, path = I18n.detect_locale("/es/home", {}, "en")
+    assert.are.same("en", locale)
+    assert.are.same("/es/home", path)
+  end)
+
+  it("should detect exact match prefix", function()
+    local locale, path = I18n.detect_locale("/es", {"en", "es"}, "en")
+    assert.are.same("es", locale)
+    assert.are.same("/", path)
+  end)
+
+  it("should detect prefix with trailing slash and return rest of path", function()
+    local locale, path = I18n.detect_locale("/es/home/page", {"en", "es"}, "en")
+    assert.are.same("es", locale)
+    assert.are.same("/home/page", path)
+  end)
+
+  it("should not detect prefix when it is a substring of another path segment", function()
+    local locale, path = I18n.detect_locale("/estate", {"en", "es"}, "en")
+    assert.are.same("en", locale)
+    assert.are.same("/estate", path)
+  end)
+
+  it("should normalize default locale to lower case", function()
+    local locale, path = I18n.detect_locale("/home", {"en", "es"}, "EN")
+    assert.are.same("en", locale)
+    assert.are.same("/home", path)
+  end)
+
+  it("should normalize candidate locale to lower case", function()
+    local locale, path = I18n.detect_locale("/es/home", {"en", "ES"}, "en")
+    assert.are.same("es", locale)
+    assert.are.same("/home", path)
+  end)
+
+  it("should return 'en' if default_locale is missing or empty", function()
+    local locale, path = I18n.detect_locale("/home", {"es", "fr"})
+    assert.are.same("en", locale)
+    assert.are.same("/home", path)
+
+    locale, path = I18n.detect_locale("/home", {"es", "fr"}, "")
+    assert.are.same("en", locale)
+    assert.are.same("/home", path)
+  end)
+end)
