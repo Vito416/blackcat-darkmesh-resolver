@@ -374,19 +374,24 @@ function Schema.validate_python(schema_name, value)
   end
   jf:write(json_encode(value))
   jf:close()
+
+  local function shell_quote(s)
+    return "'" .. string.gsub(s, "'", "'\\''") .. "'"
+  end
+
   local cmd = string.format(
-    [[python3 - <<'PY'
+    [[python3 -c '
 import json,sys,jsonschema
-with open(%q) as f: schema=json.load(f)
-with open(%q) as f: inst=json.load(f)
+with open(sys.argv[1]) as f: schema=json.load(f)
+with open(sys.argv[2]) as f: inst=json.load(f)
 try:
  jsonschema.validate(inst, schema)
  sys.exit(0)
 except jsonschema.ValidationError:
  sys.exit(1)
-PY]],
-    schema_path,
-    tmp
+' %s %s]],
+    shell_quote(schema_path),
+    shell_quote(tmp)
   )
   local ok = os.execute(cmd)
   os.remove(tmp)
