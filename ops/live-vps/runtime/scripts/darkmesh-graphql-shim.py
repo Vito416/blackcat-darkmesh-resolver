@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import concurrent.futures
 import base64
 import hashlib
 import json
@@ -293,13 +294,22 @@ class GraphQLShimHandler(BaseHTTPRequestHandler):
 
         local_edges = []
         missing_ids = []
-        for txid in requested_ids:
+
+        def _process_txid(txid):
             if txid in allowlist:
                 tx = fetch_tx(txid)
                 if tx is not None:
-                    local_edges.append({"node": tx_to_graphql_node(tx, skip_tags=skip_tags, skip_signature=skip_signature, skip_anchor=skip_anchor)})
-                    continue
-            missing_ids.append(txid)
+                    return {"node": tx_to_graphql_node(tx, skip_tags=skip_tags, skip_signature=skip_signature, skip_anchor=skip_anchor)}
+            return None
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(32, len(requested_ids) or 1)) as executor:
+            results = list(executor.map(_process_txid, requested_ids))
+
+        for txid, result in zip(requested_ids, results):
+            if result is not None:
+                local_edges.append(result)
+            else:
+                missing_ids.append(txid)
 
         upstream_edges = []
         if missing_ids and PROXY_MISSES:
