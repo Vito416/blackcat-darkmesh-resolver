@@ -3723,28 +3723,7 @@ local function ensure_cache_hints()
   state.cacheHints.hardMaxStaleSec = tonumber(state.cacheHints.hardMaxStaleSec) or 3600
 end
 
-local function ensure_state_defaults()
-  local mode = tostring(state.policyMode or "off"):lower()
-  if not VALID_POLICY_MODES[mode] then
-    mode = "off"
-  end
-  state.policyMode = mode
-  state.failOpen = state.failOpen ~= false
-  if type(state.hostPolicies) ~= "table" then
-    state.hostPolicies = {}
-  end
-  if type(state.sitePolicies) ~= "table" then
-    state.sitePolicies = {}
-  end
-  if type(state.routePolicies) ~= "table" then
-    state.routePolicies = {}
-  end
-  if type(state.dnsProofState) ~= "table" then
-    state.dnsProofState = {}
-  end
-  if type(state.refreshMeta) ~= "table" then
-    state.refreshMeta = {}
-  end
+local function ensure_auto_dns_defaults()
   if type(state.autoDns) ~= "table" then
     state.autoDns = {}
   end
@@ -3791,6 +3770,9 @@ local function ensure_state_defaults()
   state.autoDns.cronPath = state.autoDns.cronPath or "/~cron@1.0"
   state.autoDns.dohEndpoint = state.autoDns.dohEndpoint or "https://cloudflare-dns.com/dns-query"
   state.autoDns.arweaveBase = state.autoDns.arweaveBase or "https://arweave.net"
+end
+
+local function ensure_execution_flow_defaults()
   if type(state.executionFlow) ~= "table" then
     state.executionFlow = {}
   end
@@ -3823,6 +3805,9 @@ local function ensure_state_defaults()
   if state.executionFlow.maxBackoffMs > 10000 then
     state.executionFlow.maxBackoffMs = 10000
   end
+end
+
+local function ensure_admission_defaults()
   if type(state.admission) ~= "table" then
     state.admission = {}
   end
@@ -3867,6 +3852,33 @@ local function ensure_state_defaults()
       }
     end
   end
+end
+
+local function ensure_state_defaults()
+  local mode = tostring(state.policyMode or "off"):lower()
+  if not VALID_POLICY_MODES[mode] then
+    mode = "off"
+  end
+  state.policyMode = mode
+  state.failOpen = state.failOpen ~= false
+  if type(state.hostPolicies) ~= "table" then
+    state.hostPolicies = {}
+  end
+  if type(state.sitePolicies) ~= "table" then
+    state.sitePolicies = {}
+  end
+  if type(state.routePolicies) ~= "table" then
+    state.routePolicies = {}
+  end
+  if type(state.dnsProofState) ~= "table" then
+    state.dnsProofState = {}
+  end
+  if type(state.refreshMeta) ~= "table" then
+    state.refreshMeta = {}
+  end
+  ensure_auto_dns_defaults()
+  ensure_execution_flow_defaults()
+  ensure_admission_defaults()
   if type(state.resolutionCache) ~= "table" then
     state.resolutionCache = {}
   end
