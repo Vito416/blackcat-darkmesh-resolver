@@ -78,7 +78,7 @@ def parse_rfc3339(value: str) -> datetime:
             value = value[:-1] + "+00:00"
         dt = datetime.fromisoformat(value)
     except ValueError as exc:
-        raise ProjectionToolError(f"invalid_rfc3339:{value}") from exc
+        raise ProjectionToolError(f"invalid_rfc3339_date: {value}") from exc
     if dt.tzinfo is None:
         raise ProjectionToolError(f"invalid_rfc3339_no_tz:{value}")
     return dt.astimezone(timezone.utc)
