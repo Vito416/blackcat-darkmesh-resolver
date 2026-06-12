@@ -113,7 +113,29 @@ def with_result_envelope(payload):
     return payload
 
 
+_cached_projection = None
+_cached_state_mtime = None
+_cached_envelope_mtime = None
+
+def get_mtime(path):
+    try:
+        return os.stat(path).st_mtime
+    except Exception:
+        return None
+
 def load_projection():
+    global _cached_projection, _cached_state_mtime, _cached_envelope_mtime
+
+    current_state_mtime = get_mtime(STATE_FILE)
+    current_envelope_mtime = get_mtime(ENVELOPE_FILE)
+
+    if (
+        _cached_projection is not None
+        and _cached_state_mtime == current_state_mtime
+        and _cached_envelope_mtime == current_envelope_mtime
+    ):
+        return _cached_projection
+
     state = load_json_file(STATE_FILE, {})
     envelope = load_json_file(ENVELOPE_FILE, {})
     entries = (((envelope or {}).get("payload") or {}).get("entries") or [])
@@ -160,7 +182,7 @@ def load_projection():
                 continue
             host_map[host] = {"host": host, **entry_payload}
 
-    return {
+    projection = {
         "mode": state.get("mode") or "unknown",
         "reason": state.get("reason") or "",
         "updatedAt": state.get("updatedAt"),
@@ -183,6 +205,12 @@ def load_projection():
             "processTargets": process_targets,
         },
     }
+
+    _cached_projection = projection
+    _cached_state_mtime = current_state_mtime
+    _cached_envelope_mtime = current_envelope_mtime
+
+    return _cached_projection
 
 
 def lookup_entry(entries, host):
