@@ -2147,6 +2147,85 @@ local function maybe_queue_refresh_from_access(host, proof_payload, host_known, 
   }
 end
 
+local function apply_bundle_mode_and_settings(bundle, msg, fail_open_source, fail_open, mode, cache_hints_update, execution_flow_update, auto_dns_update)
+  state.policyMode = mode
+  state.failOpen = fail_open
+  ensure_cache_hints()
+  local next_cache_hints = {
+    positiveTtlSec = state.cacheHints.positiveTtlSec,
+    negativeTtlSec = state.cacheHints.negativeTtlSec,
+    staleWhileRevalidateSec = state.cacheHints.staleWhileRevalidateSec,
+    hardMaxStaleSec = state.cacheHints.hardMaxStaleSec,
+  }
+  if cache_hints_update then
+    for key, value in pairs(cache_hints_update) do
+      next_cache_hints[key] = value
+    end
+  end
+  if next_cache_hints.hardMaxStaleSec < next_cache_hints.staleWhileRevalidateSec then
+    return codec.error("INVALID_INPUT", "invalid_relation:hardMaxStaleSec", { field = "Cache-Hints" })
+  end
+  state.cacheHints = next_cache_hints
+  local next_execution_flow = execution_flow_snapshot()
+  if execution_flow_update then
+    for key, value in pairs(execution_flow_update) do
+      next_execution_flow[key] = value
+    end
+  end
+  if next_execution_flow.maxBackoffMs < next_execution_flow.baseBackoffMs then
+    return codec.error("INVALID_INPUT", "invalid_relation:Execution-Flow.maxBackoffMs", { field = "Execution-Flow" })
+  end
+  state.executionFlow = next_execution_flow
+  if auto_dns_update then
+    local next_auto_dns = {}
+    for key, value in pairs(state.autoDns) do
+      next_auto_dns[key] = value
+    end
+    for key, value in pairs(auto_dns_update) do
+      next_auto_dns[key] = value
+    end
+    state.autoDns = next_auto_dns
+  end
+  return nil
+end
+
+local function apply_bundle_policies(normalized_hosts, normalized_sites, normalized_routes, normalized_dns)
+  local candidate_hosts = normalized_hosts or state.hostPolicies
+  local candidate_sites = normalized_sites or state.sitePolicies
+  local graph_ok, graph_err = validate_policy_graph(candidate_hosts, candidate_sites)
+  if not graph_ok then
+    return codec.error("INVALID_INPUT", graph_err, { field = "hostPolicies" })
+  end
+
+  if normalized_hosts ~= nil then
+    state.hostPolicies = normalized_hosts
+  end
+  if normalized_sites ~= nil then
+    state.sitePolicies = normalized_sites
+  end
+  if normalized_routes ~= nil then
+    state.routePolicies = normalized_routes
+  end
+  if normalized_dns ~= nil then
+    state.dnsProofState = normalized_dns
+  end
+  return nil
+end
+
+local function apply_bundle_meta(bundle, msg)
+  local snapshot_id = bundle.snapshotId or msg["Snapshot-Id"] or msg.SnapshotId
+  local version = bundle.version or msg.Version
+  local generated_at = bundle.generatedAt or msg["Generated-At"] or msg.GeneratedAt
+
+  state.bundleMeta = state.bundleMeta or {}
+  state.bundleMeta.snapshotId = snapshot_id or state.bundleMeta.snapshotId
+  state.bundleMeta.version = version or state.bundleMeta.version
+  state.bundleMeta.generatedAt = generated_at or state.bundleMeta.generatedAt
+  state.bundleMeta.appliedAt = now_iso()
+  local purged_entries = invalidate_cache_all()
+  state.cacheMeta.lastInvalidatedAt = state.bundleMeta.appliedAt
+  return purged_entries
+end
 function handlers.ApplyPolicyBundle(msg)
   local ok_extra, extras = validation.require_no_extras(msg, {
     "Action",
@@ -2261,76 +2340,17 @@ function handlers.ApplyPolicyBundle(msg)
     end
   end
 
-  local candidate_hosts = normalized_hosts or state.hostPolicies
-  local candidate_sites = normalized_sites or state.sitePolicies
-  local graph_ok, graph_err = validate_policy_graph(candidate_hosts, candidate_sites)
-  if not graph_ok then
-    return codec.error("INVALID_INPUT", graph_err, { field = "hostPolicies" })
+  local policy_err = apply_bundle_policies(normalized_hosts, normalized_sites, normalized_routes, normalized_dns)
+  if policy_err then
+    return policy_err
   end
 
-  if normalized_hosts ~= nil then
-    state.hostPolicies = normalized_hosts
-  end
-  if normalized_sites ~= nil then
-    state.sitePolicies = normalized_sites
-  end
-  if normalized_routes ~= nil then
-    state.routePolicies = normalized_routes
-  end
-  if normalized_dns ~= nil then
-    state.dnsProofState = normalized_dns
+  local settings_err = apply_bundle_mode_and_settings(bundle, msg, fail_open_source, fail_open, mode, cache_hints_update, execution_flow_update, auto_dns_update)
+  if settings_err then
+    return settings_err
   end
 
-  state.policyMode = mode
-  state.failOpen = fail_open
-  ensure_cache_hints()
-  local next_cache_hints = {
-    positiveTtlSec = state.cacheHints.positiveTtlSec,
-    negativeTtlSec = state.cacheHints.negativeTtlSec,
-    staleWhileRevalidateSec = state.cacheHints.staleWhileRevalidateSec,
-    hardMaxStaleSec = state.cacheHints.hardMaxStaleSec,
-  }
-  if cache_hints_update then
-    for key, value in pairs(cache_hints_update) do
-      next_cache_hints[key] = value
-    end
-  end
-  if next_cache_hints.hardMaxStaleSec < next_cache_hints.staleWhileRevalidateSec then
-    return codec.error("INVALID_INPUT", "invalid_relation:hardMaxStaleSec", { field = "Cache-Hints" })
-  end
-  state.cacheHints = next_cache_hints
-  local next_execution_flow = execution_flow_snapshot()
-  if execution_flow_update then
-    for key, value in pairs(execution_flow_update) do
-      next_execution_flow[key] = value
-    end
-  end
-  if next_execution_flow.maxBackoffMs < next_execution_flow.baseBackoffMs then
-    return codec.error("INVALID_INPUT", "invalid_relation:Execution-Flow.maxBackoffMs", { field = "Execution-Flow" })
-  end
-  state.executionFlow = next_execution_flow
-  if auto_dns_update then
-    local next_auto_dns = {}
-    for key, value in pairs(state.autoDns) do
-      next_auto_dns[key] = value
-    end
-    for key, value in pairs(auto_dns_update) do
-      next_auto_dns[key] = value
-    end
-    state.autoDns = next_auto_dns
-  end
-
-  local snapshot_id = bundle.snapshotId or msg["Snapshot-Id"] or msg.SnapshotId
-  local version = bundle.version or msg.Version
-  local generated_at = bundle.generatedAt or msg["Generated-At"] or msg.GeneratedAt
-
-  state.bundleMeta = state.bundleMeta or {}
-  state.bundleMeta.snapshotId = snapshot_id or state.bundleMeta.snapshotId
-  state.bundleMeta.version = version or state.bundleMeta.version
-  state.bundleMeta.generatedAt = generated_at or state.bundleMeta.generatedAt
-  state.bundleMeta.appliedAt = now_iso()
-  local purged_entries = invalidate_cache_all()
-  state.cacheMeta.lastInvalidatedAt = state.bundleMeta.appliedAt
+  local purged_entries = apply_bundle_meta(bundle, msg)
 
   return codec.ok {
     schemaVersion = "1.0",
@@ -2371,7 +2391,6 @@ function handlers.ApplyPolicyBundle(msg)
     executionFlow = execution_flow_snapshot(),
   }
 end
-
 function handlers.InvalidateResolverCache(msg)
   local ok_extra, extras = validation.require_no_extras(msg, {
     "Action",
