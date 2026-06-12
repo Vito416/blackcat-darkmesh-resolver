@@ -132,9 +132,11 @@ def load_projection():
         if raw_entry.get("host") is not None:
             raw_hosts.append(raw_entry.get("host"))
         hosts = []
+        seen_hosts = set()
         for raw_host in raw_hosts:
             host = normalize_host(raw_host)
-            if host and host not in hosts:
+            if host and host not in seen_hosts:
+                seen_hosts.add(host)
                 hosts.append(host)
         if not hosts:
             continue
