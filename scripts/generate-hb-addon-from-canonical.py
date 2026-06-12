@@ -28,11 +28,11 @@ OVERLAY_ANCHOR = "local normalize_path\n"
 REPLACEMENTS = [
     (
         "  local route_policy = state.routePolicies[host]\n",
-        "  local route_policy = lookup_host_scoped_entry(state.routePolicies, host)\n",
+        "  local route_policy\n  for _, c in ipairs(host_lookup_candidates(host)) do route_policy = state.routePolicies[c] if route_policy then break end end\n",
     ),
     (
         "  local deny_entry = deny_hosts[host]\n",
-        "  local deny_entry = lookup_host_scoped_entry(deny_hosts, host)\n",
+        "  local deny_entry\n  for _, c in ipairs(host_lookup_candidates(host)) do deny_entry = deny_hosts[c] if deny_entry then break end end\n",
     ),
     (
         "  if admission.allowlistEnabled == true then\n"
@@ -40,14 +40,15 @@ REPLACEMENTS = [
         "    if allow_hosts[host] == nil then\n",
         "  if admission.allowlistEnabled == true then\n"
         "    local allow_hosts = admission.allowHosts or {}\n"
-        "    local allow_entry = lookup_host_scoped_entry(allow_hosts, host)\n"
+        "    local allow_entry\n"
+        "    for _, c in ipairs(host_lookup_candidates(host)) do allow_entry = allow_hosts[c] if allow_entry then break end end\n"
         "    if allow_entry == nil then\n",
     ),
     (
         "  local host_policy = state.hostPolicies[host]\n"
         "  local host_known = host_policy ~= nil\n"
         "  local proof_payload = build_proof_payload(host)\n",
-        "  local host_policy = lookup_host_scoped_entry(state.hostPolicies, host)\n"
+        "  local host_policy\n  for _, c in ipairs(host_lookup_candidates(host)) do host_policy = state.hostPolicies[c] if host_policy then break end end\n"
         "  local host_known = host_policy ~= nil\n"
         "  local proof_payload = build_proof_payload(host)\n",
     ),
@@ -55,7 +56,7 @@ REPLACEMENTS = [
         "  local host_policy = state.hostPolicies[host]\n"
         "  local host_known = host_policy ~= nil\n"
         "  local site_obj, process_obj = infer_site_process(host, host_policy)\n",
-        "  local host_policy = lookup_host_scoped_entry(state.hostPolicies, host)\n"
+        "  local host_policy\n  for _, c in ipairs(host_lookup_candidates(host)) do host_policy = state.hostPolicies[c] if host_policy then break end end\n"
         "  local host_known = host_policy ~= nil\n"
         "  local site_obj, process_obj = infer_site_process(host, host_policy)\n",
     ),
