@@ -5574,6 +5574,61 @@ local function maybe_queue_refresh_from_access(host, proof_payload, host_known, 
   }
 end
 
+local function extract_bundle_config(msg, bundle)
+  local mode_source = bundle.policyMode or bundle.mode or msg["Policy-Mode"] or msg.PolicyMode
+  local mode, mode_fallback_reason = normalize_mode(mode_source)
+  if mode_fallback_reason and mode_source ~= nil then
+    return nil, "Invalid policy mode", "Policy-Mode"
+  end
+
+  local fail_open_source = bundle.failOpen
+  if fail_open_source == nil then
+    fail_open_source = msg["Fail-Open"] or msg.FailOpen
+  end
+  local fail_open, fail_open_err = parse_fail_open(fail_open_source, state.failOpen ~= false)
+  if fail_open == nil then
+    return nil, fail_open_err, "Fail-Open"
+  end
+
+  local cache_hints_source = bundle.cacheHints or msg["Cache-Hints"] or msg.CacheHints
+  local cache_hints_update, cache_err = normalize_cache_hints(cache_hints_source)
+  if cache_err then
+    return nil, cache_err, "Cache-Hints"
+  end
+
+  local execution_flow_source = bundle.executionFlow or bundle["Execution-Flow"] or msg["Execution-Flow"] or msg.ExecutionFlow
+  local execution_flow_update, execution_flow_err = normalize_execution_flow(execution_flow_source)
+  if execution_flow_err then
+    return nil, execution_flow_err, "Execution-Flow"
+  end
+
+  local auto_dns_source = bundle.autoDns or msg["Auto-Dns"] or msg.AutoDns
+  local auto_dns_update, auto_dns_err = normalize_auto_dns(auto_dns_source)
+  if auto_dns_err then
+    return nil, auto_dns_err, "Auto-Dns"
+  end
+
+  return { mode = mode, failOpen = fail_open, cacheHints = cache_hints_update, executionFlow = execution_flow_update, autoDns = auto_dns_update }
+end
+
+local function extract_bundle_policies(msg, bundle)
+  local host_input = bundle.hostPolicies or bundle.hosts or msg["Host-Policies"] or msg.HostPolicies
+  local site_input = bundle.sitePolicies or bundle.sites or msg["Site-Policies"] or msg.SitePolicies
+  local route_input = bundle.routePolicies or bundle.routes or msg["Route-Policies"] or msg.RoutePolicies
+  local dns_input = bundle.dnsProofState or bundle.dnsProof or msg["DNS-Proof-State"] or msg.DnsProofState
+
+  local normalized_hosts, hosts_err = normalize_host_policies(host_input)
+  if hosts_err then return nil, hosts_err, "hostPolicies" end
+  local normalized_sites, sites_err = normalize_site_policies(site_input)
+  if sites_err then return nil, sites_err, "sitePolicies" end
+  local normalized_dns, dns_err = normalize_dns_proof_state(dns_input)
+  if dns_err then return nil, dns_err, "dnsProofState" end
+  local normalized_routes, routes_err = normalize_route_policies(route_input)
+  if routes_err then return nil, routes_err, "routePolicies" end
+
+  return { hosts = normalized_hosts, sites = normalized_sites, routes = normalized_routes, dns = normalized_dns }
+end
+
 function handlers.ApplyPolicyBundle(msg)
   local ok_extra, extras = validation.require_no_extras(msg, {
     "Action",
@@ -5606,73 +5661,27 @@ function handlers.ApplyPolicyBundle(msg)
   end
   bundle = bundle or {}
 
-  local mode_source = bundle.policyMode or bundle.mode or msg["Policy-Mode"] or msg.PolicyMode
-  local mode, mode_fallback_reason = normalize_mode(mode_source)
-  if mode_fallback_reason and mode_source ~= nil then
-    return codec.error("INVALID_INPUT", "Invalid policy mode", { field = "Policy-Mode" })
+  local config_updates, config_err, config_field = extract_bundle_config(msg, bundle)
+  if not config_updates then
+    return codec.error("INVALID_INPUT", config_err, { field = config_field })
   end
-
-  local fail_open_source = bundle.failOpen
-  if fail_open_source == nil then
-    fail_open_source = msg["Fail-Open"] or msg.FailOpen
-  end
-  local fail_open, fail_open_err = parse_fail_open(fail_open_source, state.failOpen ~= false)
-  if fail_open == nil then
-    return codec.error("INVALID_INPUT", fail_open_err, { field = "Fail-Open" })
-  end
-
-  local cache_hints_source = bundle.cacheHints or msg["Cache-Hints"] or msg.CacheHints
-  local cache_hints_update, cache_err = normalize_cache_hints(cache_hints_source)
-  if cache_err then
-    return codec.error("INVALID_INPUT", cache_err, { field = "Cache-Hints" })
-  end
-
-  local execution_flow_source = bundle.executionFlow or bundle["Execution-Flow"] or msg["Execution-Flow"] or msg.ExecutionFlow
-  local execution_flow_update, execution_flow_err = normalize_execution_flow(execution_flow_source)
-  if execution_flow_err then
-    return codec.error("INVALID_INPUT", execution_flow_err, { field = "Execution-Flow" })
-  end
-
-  local auto_dns_source = bundle.autoDns or msg["Auto-Dns"] or msg.AutoDns
-  local auto_dns_update, auto_dns_err = normalize_auto_dns(auto_dns_source)
-  if auto_dns_err then
-    return codec.error("INVALID_INPUT", auto_dns_err, { field = "Auto-Dns" })
-  end
-
-  local host_input = bundle.hostPolicies or bundle.hosts or msg["Host-Policies"] or msg.HostPolicies
-  local site_input = bundle.sitePolicies or bundle.sites or msg["Site-Policies"] or msg.SitePolicies
-  local route_input = bundle.routePolicies or bundle.routes or msg["Route-Policies"] or msg.RoutePolicies
-  local dns_input = bundle.dnsProofState or bundle.dnsProof or msg["DNS-Proof-State"] or msg.DnsProofState
-
-  local normalized_hosts, hosts_err = normalize_host_policies(host_input)
-  if hosts_err then
-    return codec.error("INVALID_INPUT", hosts_err, { field = "hostPolicies" })
-  end
-  local normalized_sites, sites_err = normalize_site_policies(site_input)
-  if sites_err then
-    return codec.error("INVALID_INPUT", sites_err, { field = "sitePolicies" })
-  end
-  local normalized_dns, dns_err = normalize_dns_proof_state(dns_input)
-  if dns_err then
-    return codec.error("INVALID_INPUT", dns_err, { field = "dnsProofState" })
-  end
-  local normalized_routes, routes_err = normalize_route_policies(route_input)
-  if routes_err then
-    return codec.error("INVALID_INPUT", routes_err, { field = "routePolicies" })
+  local policy_updates, policy_err, policy_field = extract_bundle_policies(msg, bundle)
+  if not policy_updates then
+    return codec.error("INVALID_INPUT", policy_err, { field = policy_field })
   end
 
   if not ALLOW_CENTRALIZED_BUNDLE_WRITES then
     local blocked_fields = {}
-    if normalized_hosts ~= nil then
+    if policy_updates.hosts ~= nil then
       table.insert(blocked_fields, "hostPolicies")
     end
-    if normalized_sites ~= nil then
+    if policy_updates.sites ~= nil then
       table.insert(blocked_fields, "sitePolicies")
     end
-    if normalized_routes ~= nil then
+    if policy_updates.routes ~= nil then
       table.insert(blocked_fields, "routePolicies")
     end
-    if normalized_dns ~= nil then
+    if policy_updates.dns ~= nil then
       table.insert(blocked_fields, "dnsProofState")
     end
 
@@ -5688,28 +5697,28 @@ function handlers.ApplyPolicyBundle(msg)
     end
   end
 
-  local candidate_hosts = normalized_hosts or state.hostPolicies
-  local candidate_sites = normalized_sites or state.sitePolicies
+  local candidate_hosts = policy_updates.hosts or state.hostPolicies
+  local candidate_sites = policy_updates.sites or state.sitePolicies
   local graph_ok, graph_err = validate_policy_graph(candidate_hosts, candidate_sites)
   if not graph_ok then
     return codec.error("INVALID_INPUT", graph_err, { field = "hostPolicies" })
   end
 
-  if normalized_hosts ~= nil then
-    state.hostPolicies = normalized_hosts
+  if policy_updates.hosts ~= nil then
+    state.hostPolicies = policy_updates.hosts
   end
-  if normalized_sites ~= nil then
-    state.sitePolicies = normalized_sites
+  if policy_updates.sites ~= nil then
+    state.sitePolicies = policy_updates.sites
   end
-  if normalized_routes ~= nil then
-    state.routePolicies = normalized_routes
+  if policy_updates.routes ~= nil then
+    state.routePolicies = policy_updates.routes
   end
-  if normalized_dns ~= nil then
-    state.dnsProofState = normalized_dns
+  if policy_updates.dns ~= nil then
+    state.dnsProofState = policy_updates.dns
   end
 
-  state.policyMode = mode
-  state.failOpen = fail_open
+  state.policyMode = config_updates.mode
+  state.failOpen = config_updates.failOpen
   ensure_cache_hints()
   local next_cache_hints = {
     positiveTtlSec = state.cacheHints.positiveTtlSec,
@@ -5717,8 +5726,8 @@ function handlers.ApplyPolicyBundle(msg)
     staleWhileRevalidateSec = state.cacheHints.staleWhileRevalidateSec,
     hardMaxStaleSec = state.cacheHints.hardMaxStaleSec,
   }
-  if cache_hints_update then
-    for key, value in pairs(cache_hints_update) do
+  if config_updates.cacheHints then
+    for key, value in pairs(config_updates.cacheHints) do
       next_cache_hints[key] = value
     end
   end
@@ -5727,8 +5736,8 @@ function handlers.ApplyPolicyBundle(msg)
   end
   state.cacheHints = next_cache_hints
   local next_execution_flow = execution_flow_snapshot()
-  if execution_flow_update then
-    for key, value in pairs(execution_flow_update) do
+  if config_updates.executionFlow then
+    for key, value in pairs(config_updates.executionFlow) do
       next_execution_flow[key] = value
     end
   end
@@ -5736,12 +5745,12 @@ function handlers.ApplyPolicyBundle(msg)
     return codec.error("INVALID_INPUT", "invalid_relation:Execution-Flow.maxBackoffMs", { field = "Execution-Flow" })
   end
   state.executionFlow = next_execution_flow
-  if auto_dns_update then
+  if config_updates.autoDns then
     local next_auto_dns = {}
     for key, value in pairs(state.autoDns) do
       next_auto_dns[key] = value
     end
-    for key, value in pairs(auto_dns_update) do
+    for key, value in pairs(config_updates.autoDns) do
       next_auto_dns[key] = value
     end
     state.autoDns = next_auto_dns
