@@ -3924,6 +3924,28 @@ local function parse_boolean_field(value, field_name, current_value)
   return parsed, nil
 end
 
+local function parse_int_field(raw_value, field_name, min_value, max_value)
+  local value = tonumber(raw_value)
+  if not value or value % 1 ~= 0 then
+    return nil, ("invalid_number:%s"):format(field_name)
+  end
+  if value < min_value or value > max_value then
+    return nil, ("invalid_range:%s"):format(field_name)
+  end
+  return value, nil
+end
+
+local function assign_field(out, input, field_name, path, parser, ...)
+  if input[field_name] ~= nil then
+    local parsed, err = parser(input[field_name], path, ...)
+    if err then
+      return false, err
+    end
+    out[field_name] = parsed
+  end
+  return true
+end
+
 local function normalize_device_path(raw_value, field_name)
   if raw_value == nil then
     return nil
@@ -3971,117 +3993,42 @@ local function normalize_auto_dns(input)
   end
 
   local out = {}
-  local function parse_int(raw_value, field_name, min_value, max_value)
-    local value = tonumber(raw_value)
-    if not value or value % 1 ~= 0 then
-      return nil, ("invalid_number:%s"):format(field_name)
+  local function assign(field, path, parser, ...)
+    local ok, err = assign_field(out, input, field, path, parser, ...)
+    if not ok then
+      return false, err
     end
-    if value < min_value or value > max_value then
-      return nil, ("invalid_range:%s"):format(field_name)
-    end
-    return value, nil
+    return true
   end
-  if input.enabled ~= nil then
-    local enabled, enabled_err = parse_boolean_field(input.enabled, "autoDns.enabled", state.autoDns.enabled == true)
-    if enabled_err then
-      return nil, enabled_err
-    end
-    out.enabled = enabled
-  end
-  if input.refreshOnStale ~= nil then
-    local refresh_on_stale, refresh_on_stale_err =
-      parse_boolean_field(input.refreshOnStale, "autoDns.refreshOnStale", state.autoDns.refreshOnStale ~= false)
-    if refresh_on_stale_err then
-      return nil, refresh_on_stale_err
-    end
-    out.refreshOnStale = refresh_on_stale
-  end
-  if input.requireChallenge ~= nil then
-    local require_challenge, require_challenge_err = parse_boolean_field(
-      input.requireChallenge,
-      "autoDns.requireChallenge",
-      state.autoDns.requireChallenge == true
-    )
-    if require_challenge_err then
-      return nil, require_challenge_err
-    end
-    out.requireChallenge = require_challenge
-  end
-  if input.refreshIntervalSec ~= nil then
-    local parsed, parsed_err = parse_int(input.refreshIntervalSec, "autoDns.refreshIntervalSec", 30, 86400)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.refreshIntervalSec = parsed
-  end
-  if input.maxHostsPerRun ~= nil then
-    local parsed, parsed_err = parse_int(input.maxHostsPerRun, "autoDns.maxHostsPerRun", 1, 500)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.maxHostsPerRun = parsed
-  end
-  if input.staleGraceSec ~= nil then
-    local parsed, parsed_err = parse_int(input.staleGraceSec, "autoDns.staleGraceSec", 0, 172800)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.staleGraceSec = parsed
-  end
-  if input.staleRefreshMinIntervalSec ~= nil then
-    local parsed, parsed_err = parse_int(
-      input.staleRefreshMinIntervalSec,
-      "autoDns.staleRefreshMinIntervalSec",
-      0,
-      86400
-    )
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.staleRefreshMinIntervalSec = parsed
-  end
-  if input.challengeTtlSec ~= nil then
-    local parsed, parsed_err = parse_int(input.challengeTtlSec, "autoDns.challengeTtlSec", 30, 7200)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.challengeTtlSec = parsed
-  end
-  if input.relayPath ~= nil then
-    local relay_path, relay_path_err = normalize_device_path(input.relayPath, "autoDns.relayPath")
-    if relay_path_err then
-      return nil, relay_path_err
-    end
-    out.relayPath = relay_path
-  end
-  if input.cachePath ~= nil then
-    local cache_path, cache_path_err = normalize_device_path(input.cachePath, "autoDns.cachePath")
-    if cache_path_err then
-      return nil, cache_path_err
-    end
-    out.cachePath = cache_path
-  end
-  if input.cronPath ~= nil then
-    local cron_path, cron_path_err = normalize_device_path(input.cronPath, "autoDns.cronPath")
-    if cron_path_err then
-      return nil, cron_path_err
-    end
-    out.cronPath = cron_path
-  end
-  if input.dohEndpoint ~= nil then
-    local doh_endpoint, doh_endpoint_err = normalize_https_url(input.dohEndpoint, "autoDns.dohEndpoint")
-    if doh_endpoint_err then
-      return nil, doh_endpoint_err
-    end
-    out.dohEndpoint = doh_endpoint
-  end
-  if input.arweaveBase ~= nil then
-    local arweave_base, arweave_base_err = normalize_https_url(input.arweaveBase, "autoDns.arweaveBase")
-    if arweave_base_err then
-      return nil, arweave_base_err
-    end
-    out.arweaveBase = arweave_base
-  end
+
+  local ok, err
+  ok, err = assign("enabled", "autoDns.enabled", parse_boolean_field, state.autoDns.enabled == true)
+  if not ok then return nil, err end
+  ok, err = assign("refreshOnStale", "autoDns.refreshOnStale", parse_boolean_field, state.autoDns.refreshOnStale ~= false)
+  if not ok then return nil, err end
+  ok, err = assign("requireChallenge", "autoDns.requireChallenge", parse_boolean_field, state.autoDns.requireChallenge == true)
+  if not ok then return nil, err end
+  ok, err = assign("refreshIntervalSec", "autoDns.refreshIntervalSec", parse_int_field, 30, 86400)
+  if not ok then return nil, err end
+  ok, err = assign("maxHostsPerRun", "autoDns.maxHostsPerRun", parse_int_field, 1, 500)
+  if not ok then return nil, err end
+  ok, err = assign("staleGraceSec", "autoDns.staleGraceSec", parse_int_field, 0, 172800)
+  if not ok then return nil, err end
+  ok, err = assign("staleRefreshMinIntervalSec", "autoDns.staleRefreshMinIntervalSec", parse_int_field, 0, 86400)
+  if not ok then return nil, err end
+  ok, err = assign("challengeTtlSec", "autoDns.challengeTtlSec", parse_int_field, 30, 7200)
+  if not ok then return nil, err end
+  ok, err = assign("relayPath", "autoDns.relayPath", normalize_device_path)
+  if not ok then return nil, err end
+  ok, err = assign("cachePath", "autoDns.cachePath", normalize_device_path)
+  if not ok then return nil, err end
+  ok, err = assign("cronPath", "autoDns.cronPath", normalize_device_path)
+  if not ok then return nil, err end
+  ok, err = assign("dohEndpoint", "autoDns.dohEndpoint", normalize_https_url)
+  if not ok then return nil, err end
+  ok, err = assign("arweaveBase", "autoDns.arweaveBase", normalize_https_url)
+  if not ok then return nil, err end
+
   return out
 end
 
@@ -4092,46 +4039,26 @@ local function normalize_cache_hints(input)
   if type(input) ~= "table" then
     return nil, "invalid_type:Cache-Hints"
   end
-  local function parse_cache_hint_number(raw_value, hint_name, min_value, max_value)
-    local value = tonumber(raw_value)
-    if not value or value % 1 ~= 0 then
-      return nil, ("invalid_number:%s"):format(hint_name)
-    end
-    if value < min_value or value > max_value then
-      return nil, ("invalid_range:%s"):format(hint_name)
-    end
-    return value, nil
-  end
+
   local out = {}
-  if input.positiveTtlSec ~= nil then
-    local parsed, parse_err = parse_cache_hint_number(input.positiveTtlSec, "positiveTtlSec", 1, 86400)
-    if parse_err then
-      return nil, parse_err
+  local function assign(field, path, parser, ...)
+    local ok, err = assign_field(out, input, field, path, parser, ...)
+    if not ok then
+      return false, err
     end
-    out.positiveTtlSec = parsed
+    return true
   end
-  if input.negativeTtlSec ~= nil then
-    local parsed, parse_err = parse_cache_hint_number(input.negativeTtlSec, "negativeTtlSec", 1, 86400)
-    if parse_err then
-      return nil, parse_err
-    end
-    out.negativeTtlSec = parsed
-  end
-  if input.staleWhileRevalidateSec ~= nil then
-    local parsed, parse_err =
-      parse_cache_hint_number(input.staleWhileRevalidateSec, "staleWhileRevalidateSec", 0, 86400)
-    if parse_err then
-      return nil, parse_err
-    end
-    out.staleWhileRevalidateSec = parsed
-  end
-  if input.hardMaxStaleSec ~= nil then
-    local parsed, parse_err = parse_cache_hint_number(input.hardMaxStaleSec, "hardMaxStaleSec", 0, 172800)
-    if parse_err then
-      return nil, parse_err
-    end
-    out.hardMaxStaleSec = parsed
-  end
+
+  local ok, err
+  ok, err = assign("positiveTtlSec", "positiveTtlSec", parse_int_field, 1, 86400)
+  if not ok then return nil, err end
+  ok, err = assign("negativeTtlSec", "negativeTtlSec", parse_int_field, 1, 86400)
+  if not ok then return nil, err end
+  ok, err = assign("staleWhileRevalidateSec", "staleWhileRevalidateSec", parse_int_field, 0, 86400)
+  if not ok then return nil, err end
+  ok, err = assign("hardMaxStaleSec", "hardMaxStaleSec", parse_int_field, 0, 172800)
+  if not ok then return nil, err end
+
   return out
 end
 
@@ -4144,15 +4071,12 @@ local function normalize_execution_flow(input)
   end
   local out = {}
 
-  local function parse_int(raw_value, field_name, min_value, max_value)
-    local value = tonumber(raw_value)
-    if not value or value % 1 ~= 0 then
-      return nil, ("invalid_number:%s"):format(field_name)
+  local function assign(field, path, parser, ...)
+    local ok, err = assign_field(out, input, field, path, parser, ...)
+    if not ok then
+      return false, err
     end
-    if value < min_value or value > max_value then
-      return nil, ("invalid_range:%s"):format(field_name)
-    end
-    return value, nil
+    return true
   end
 
   if input.mode ~= nil then
@@ -4162,60 +4086,21 @@ local function normalize_execution_flow(input)
     end
     out.mode = mode
   end
-  if input.preflightSchedule ~= nil then
-    local parsed, parsed_err = parse_boolean_field(
-      input.preflightSchedule,
-      "Execution-Flow.preflightSchedule",
-      state.executionFlow.preflightSchedule ~= false
-    )
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.preflightSchedule = parsed
-  end
-  if input.requireNumericSlot ~= nil then
-    local parsed, parsed_err = parse_boolean_field(
-      input.requireNumericSlot,
-      "Execution-Flow.requireNumericSlot",
-      state.executionFlow.requireNumericSlot ~= false
-    )
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.requireNumericSlot = parsed
-  end
-  if input.singleFlightPerProcess ~= nil then
-    local parsed, parsed_err = parse_boolean_field(
-      input.singleFlightPerProcess,
-      "Execution-Flow.singleFlightPerProcess",
-      state.executionFlow.singleFlightPerProcess ~= false
-    )
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.singleFlightPerProcess = parsed
-  end
-  if input.maxAttempts ~= nil then
-    local parsed, parsed_err = parse_int(input.maxAttempts, "Execution-Flow.maxAttempts", 1, 10)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.maxAttempts = parsed
-  end
-  if input.baseBackoffMs ~= nil then
-    local parsed, parsed_err = parse_int(input.baseBackoffMs, "Execution-Flow.baseBackoffMs", 50, 5000)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.baseBackoffMs = parsed
-  end
-  if input.maxBackoffMs ~= nil then
-    local parsed, parsed_err = parse_int(input.maxBackoffMs, "Execution-Flow.maxBackoffMs", 50, 10000)
-    if parsed_err then
-      return nil, parsed_err
-    end
-    out.maxBackoffMs = parsed
-  end
+
+  local ok, err
+  ok, err = assign("preflightSchedule", "Execution-Flow.preflightSchedule", parse_boolean_field, state.executionFlow.preflightSchedule ~= false)
+  if not ok then return nil, err end
+  ok, err = assign("requireNumericSlot", "Execution-Flow.requireNumericSlot", parse_boolean_field, state.executionFlow.requireNumericSlot ~= false)
+  if not ok then return nil, err end
+  ok, err = assign("singleFlightPerProcess", "Execution-Flow.singleFlightPerProcess", parse_boolean_field, state.executionFlow.singleFlightPerProcess ~= false)
+  if not ok then return nil, err end
+  ok, err = assign("maxAttempts", "Execution-Flow.maxAttempts", parse_int_field, 1, 10)
+  if not ok then return nil, err end
+  ok, err = assign("baseBackoffMs", "Execution-Flow.baseBackoffMs", parse_int_field, 50, 5000)
+  if not ok then return nil, err end
+  ok, err = assign("maxBackoffMs", "Execution-Flow.maxBackoffMs", parse_int_field, 50, 10000)
+  if not ok then return nil, err end
+
   if out.baseBackoffMs ~= nil and out.maxBackoffMs ~= nil and out.maxBackoffMs < out.baseBackoffMs then
     return nil, "invalid_relation:Execution-Flow.maxBackoffMs"
   end
