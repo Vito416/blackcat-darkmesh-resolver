@@ -30,10 +30,15 @@ end
 
 Metrics.register = register
 
+local function shell_escape(s)
+  if not s then return "''" end
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
 local function ensure_dir(path)
   local dir = path:match "(.+)/[^/]+$"
   if dir then
-    os.execute(string.format('mkdir -p "%s"', dir))
+    os.execute(string.format('mkdir -p %s', shell_escape(dir)))
   end
 end
 
@@ -61,7 +66,7 @@ local function enforce_prom_mode(path)
   if not PROM_MODE or PROM_MODE == "" then
     return
   end
-  os.execute(string.format('chmod %s "%s"', PROM_MODE, path))
+  os.execute(string.format('chmod %s %s', shell_escape(PROM_MODE), shell_escape(path)))
 end
 
 function Metrics.inc(name, value)
