@@ -38,7 +38,8 @@ local function next_tx()
 end
 
 local function ensure_dir(path)
-  os.execute(string.format('mkdir -p "%s"', path))
+  local escaped = path:gsub("'", "'\\''")
+  os.execute(string.format("mkdir -p '%s'", escaped))
 end
 
 local function bin_to_hex(bytes)
