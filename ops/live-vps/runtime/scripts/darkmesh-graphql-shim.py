@@ -83,7 +83,9 @@ def b64url_decode(value):
 
 
 def b64url_encode(data):
-    return base64.urlsafe_b64encode(data).decode("ascii").rstrip("=")
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
 
 
 def decode_tag_value(value):
