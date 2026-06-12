@@ -574,6 +574,10 @@ local function build_url(base_url, path)
   return base_url .. path
 end
 
+local function shell_escape(s)
+  return "'" .. tostring(s):gsub("'", "'\\''") .. "'"
+end
+
 ---Generate responsive variants for an image using a deterministic URL pattern.
 -- The pattern is: {base}/{width}w/{basename}.{format}
 function Assets.build_image_variants(src, opts)
@@ -617,10 +621,11 @@ function Assets.cdn_invalidate(paths)
   local endpoint = os.getenv "CDN_PURGE_URL"
   for _, path in ipairs(paths) do
     if endpoint and endpoint ~= "" then
-      os.execute(string.format("curl -s -X PURGE %s%s >/dev/null 2>&1", endpoint, path))
+      local url = endpoint .. path
+      os.execute(string.format("curl -s -X PURGE %s >/dev/null 2>&1", shell_escape(url)))
     else
       -- fallback: no-op echo
-      os.execute(string.format('echo "PURGE %s" >/dev/null', path))
+      os.execute(string.format("echo PURGE %s >/dev/null", shell_escape(path)))
     end
     purged = purged + 1
   end
