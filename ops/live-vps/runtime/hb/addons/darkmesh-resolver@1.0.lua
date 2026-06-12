@@ -3823,16 +3823,6 @@ end
 
 local cjson_ok, cjson = pcall(require, "cjson.safe")
 
-local function encode_json(value)
-  if cjson_ok and type(cjson) == "table" and type(cjson.encode) == "function" then
-    local ok_encoded, encoded = pcall(cjson.encode, value)
-    if ok_encoded and type(encoded) == "string" then
-      return encoded
-    end
-  end
-  return tostring(value)
-end
-
 local function tag_value(tags, name)
   if type(tags) ~= "table" then
     return nil
