@@ -29,6 +29,13 @@ local SIG_TYPE = os.getenv "AUTH_SIGNATURE_TYPE" or "hmac" -- hmac | ed25519
 local JWT_SECRET = os.getenv "AUTH_JWT_HS_SECRET"
 local REQUIRE_JWT = os.getenv "AUTH_REQUIRE_JWT" == "1"
 local DEVICE_TOKEN = os.getenv "AUTH_DEVICE_TOKEN"
+
+local function shell_escape(s)
+  if type(s) ~= "string" then
+    s = tostring(s)
+  end
+  return "'" .. s:gsub("'", "'\\''") .. "'"
+end
 local REQUIRE_DEVICE = os.getenv "AUTH_REQUIRE_DEVICE_TOKEN" == "1"
 local REJECT_PLACEHOLDERS = os.getenv "ALLOW_PLACEHOLDER_SECRETS" ~= "1"
 local PLACEHOLDER_SECRETS = {
@@ -411,10 +418,10 @@ function Auth.require_signature(msg)
         f:close()
       end
       local cmd = string.format(
-        "openssl pkeyutl -verify -pubin -inkey %q -rawin -in %q -sigfile %q 2>/dev/null",
-        SIG_PUBLIC,
-        tmp,
-        tmp .. ".sig"
+        "openssl pkeyutl -verify -pubin -inkey %s -rawin -in %s -sigfile %s 2>/dev/null",
+        shell_escape(SIG_PUBLIC),
+        shell_escape(tmp),
+        shell_escape(tmp .. ".sig")
       )
       local sf = io.open(tmp .. ".sig", "w")
       if sf then
