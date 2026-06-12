@@ -2772,7 +2772,7 @@ function handlers.RunAutoDnsTick(msg)
   }
 end
 
-function handlers.ApplyDnsRefreshResult(msg)
+local function parse_dns_refresh_msg(msg)
   local ok_extra, extras = validation.require_no_extras(msg, {
     "Action",
     "Request-Id",
@@ -2814,17 +2814,17 @@ function handlers.ApplyDnsRefreshResult(msg)
     "hmac",
   })
   if not ok_extra then
-    return codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
+    return nil, codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
   end
 
   local ok_fields, missing = validation.require_fields(msg, { "Host" })
   if not ok_fields then
-    return codec.error("INVALID_INPUT", "Missing field", { missing = missing })
+    return nil, codec.error("INVALID_INPUT", "Missing field", { missing = missing })
   end
 
   local host, host_err = normalize_host(msg.Host, "Host")
   if not host then
-    return codec.error("INVALID_INPUT", host_err, { field = "Host" })
+    return nil, codec.error("INVALID_INPUT", host_err, { field = "Host" })
   end
 
   local proof_state = normalize_proof_state(msg["Dns-Proof-State"] or msg.DnsProofState)
@@ -2833,7 +2833,7 @@ function handlers.ApplyDnsRefreshResult(msg)
     last_error = nil
   end
   if proof_state == nil and last_error == nil then
-    return codec.error(
+    return nil, codec.error(
       "INVALID_INPUT",
       "missing_field:Dns-Proof-State-or-Error",
       { field = "Dns-Proof-State" }
@@ -2842,14 +2842,14 @@ function handlers.ApplyDnsRefreshResult(msg)
 
   local checked_at = msg["Checked-At"] or msg.CheckedAt or now_iso()
   if type(checked_at) ~= "string" or iso_to_epoch(checked_at) == nil then
-    return codec.error("INVALID_INPUT", "invalid_format:Checked-At", { field = "Checked-At" })
+    return nil, codec.error("INVALID_INPUT", "invalid_format:Checked-At", { field = "Checked-At" })
   end
 
   local valid_until = msg["Dns-Proof-Valid-Until"] or msg.DnsProofValidUntil
   if valid_until ~= nil then
     valid_until = tostring(valid_until)
     if iso_to_epoch(valid_until) == nil then
-      return codec.error(
+      return nil, codec.error(
         "INVALID_INPUT",
         "invalid_format:Dns-Proof-Valid-Until",
         { field = "Dns-Proof-Valid-Until" }
@@ -2861,7 +2861,7 @@ function handlers.ApplyDnsRefreshResult(msg)
   if next_check_at ~= nil then
     next_check_at = tostring(next_check_at)
     if iso_to_epoch(next_check_at) == nil then
-      return codec.error("INVALID_INPUT", "invalid_format:Next-Check-At", { field = "Next-Check-At" })
+      return nil, codec.error("INVALID_INPUT", "invalid_format:Next-Check-At", { field = "Next-Check-At" })
     end
   end
 
@@ -2870,7 +2870,7 @@ function handlers.ApplyDnsRefreshResult(msg)
     local retry_err
     retry_count, retry_err = parse_int_field(msg["Retry-Count"] or msg.RetryCount, "Retry-Count", 0, 1000)
     if retry_err then
-      return codec.error("INVALID_INPUT", retry_err, { field = "Retry-Count" })
+      return nil, codec.error("INVALID_INPUT", retry_err, { field = "Retry-Count" })
     end
   end
 
@@ -2879,14 +2879,14 @@ function handlers.ApplyDnsRefreshResult(msg)
     proof_source = trim(tostring(proof_source)) or ""
     local ok_source_len, source_len_err = validation.check_length(proof_source, 128, "Dns-Proof-Source")
     if not ok_source_len or proof_source == "" then
-      return codec.error("INVALID_INPUT", source_len_err or "invalid_format:Dns-Proof-Source", { field = "Dns-Proof-Source" })
+      return nil, codec.error("INVALID_INPUT", source_len_err or "invalid_format:Dns-Proof-Source", { field = "Dns-Proof-Source" })
     end
   end
 
   local challenge_ref, challenge_ref_err =
     normalize_challenge_ref(msg["Challenge-Ref"] or msg.ChallengeRef, "Challenge-Ref")
   if challenge_ref_err then
-    return codec.error("INVALID_INPUT", challenge_ref_err, { field = "Challenge-Ref" })
+    return nil, codec.error("INVALID_INPUT", challenge_ref_err, { field = "Challenge-Ref" })
   end
 
   local proof_sequence = nil
@@ -2894,7 +2894,7 @@ function handlers.ApplyDnsRefreshResult(msg)
     local parsed_sequence, parsed_sequence_err =
       parse_int_field(msg["Dns-Proof-Seq"] or msg.DnsProofSeq, "Dns-Proof-Seq", 0, 2147483647)
     if parsed_sequence_err then
-      return codec.error("INVALID_INPUT", parsed_sequence_err, { field = "Dns-Proof-Seq" })
+      return nil, codec.error("INVALID_INPUT", parsed_sequence_err, { field = "Dns-Proof-Seq" })
     end
     proof_sequence = parsed_sequence
   end
@@ -2902,7 +2902,7 @@ function handlers.ApplyDnsRefreshResult(msg)
   local now_epoch = os.time()
   local challenge_ok, challenge_err = validate_refresh_challenge(host, challenge_ref, now_epoch)
   if not challenge_ok then
-    return codec.error("INVALID_INPUT", challenge_err, {
+    return nil, codec.error("INVALID_INPUT", challenge_err, {
       field = "Challenge-Ref",
       challengeRequired = state.autoDns.requireChallenge == true,
     })
@@ -2911,47 +2911,64 @@ function handlers.ApplyDnsRefreshResult(msg)
   local existing_proof = state.dnsProofState[host] or {}
   local existing_sequence = tonumber(existing_proof.sequence)
   if proof_sequence ~= nil and existing_sequence ~= nil and proof_sequence < existing_sequence then
-    return codec.error("INVALID_INPUT", "stale_sequence:Dns-Proof-Seq", {
+    return nil, codec.error("INVALID_INPUT", "stale_sequence:Dns-Proof-Seq", {
       field = "Dns-Proof-Seq",
       existing = existing_sequence,
       received = proof_sequence,
     })
   end
 
-  if proof_state ~= nil then
+  return {
+    host = host,
+    proof_state = proof_state,
+    last_error = last_error,
+    checked_at = checked_at,
+    valid_until = valid_until,
+    next_check_at = next_check_at,
+    retry_count = retry_count,
+    proof_source = proof_source,
+    challenge_ref = challenge_ref,
+    proof_sequence = proof_sequence,
+    existing_sequence = existing_sequence,
+  }, nil
+end
+
+local function update_dns_refresh_state(parsed, msg)
+  local host = parsed.host
+  if parsed.proof_state ~= nil then
     state.dnsProofState[host] = {
-      state = proof_state,
-      checkedAt = checked_at,
-      validUntil = valid_until,
-      source = proof_source or "autonomous-refresh",
-      challengeRef = challenge_ref,
-      sequence = proof_sequence ~= nil and proof_sequence or existing_sequence,
+      state = parsed.proof_state,
+      checkedAt = parsed.checked_at,
+      validUntil = parsed.valid_until,
+      source = parsed.proof_source or "autonomous-refresh",
+      challengeRef = parsed.challenge_ref,
+      sequence = parsed.proof_sequence ~= nil and parsed.proof_sequence or parsed.existing_sequence,
     }
   end
 
   local applied_mapping = nil
-  if proof_state == "valid" and last_error == nil then
+  if parsed.proof_state == "valid" and parsed.last_error == nil then
     local mapped, map_err, map_field = upsert_host_policy_from_proof(host, msg)
     if map_err then
-      return codec.error("INVALID_INPUT", map_err, { field = map_field or "Process-Id" })
+      return nil, codec.error("INVALID_INPUT", map_err, { field = map_field or "Process-Id" })
     end
     applied_mapping = mapped
   end
 
   local existing_meta = state.refreshMeta[host] or {}
-  local retry_value = retry_count
+  local retry_value = parsed.retry_count
   if retry_value == nil then
-    if last_error then
+    if parsed.last_error then
       retry_value = (tonumber(existing_meta.retryCount) or 0) + 1
     else
       retry_value = 0
     end
   end
 
-  local computed_next_check = next_check_at
+  local computed_next_check = parsed.next_check_at
   if computed_next_check == nil then
-    if valid_until ~= nil then
-      computed_next_check = valid_until
+    if parsed.valid_until ~= nil then
+      computed_next_check = parsed.valid_until
     else
       computed_next_check = plus_seconds_iso(state.autoDns.refreshIntervalSec)
     end
@@ -2959,8 +2976,8 @@ function handlers.ApplyDnsRefreshResult(msg)
 
   state.refreshMeta[host] = {
     nextCheckAt = computed_next_check,
-    lastCheckAt = checked_at,
-    lastError = last_error,
+    lastCheckAt = parsed.checked_at,
+    lastError = parsed.last_error,
     retryCount = retry_value,
     refreshRequestedAt = nil,
     lastRequestedReason = nil,
@@ -2971,13 +2988,31 @@ function handlers.ApplyDnsRefreshResult(msg)
   local removed = invalidate_cache_by_host(host)
   state.cacheMeta.lastInvalidatedAt = now_iso()
 
+  return {
+    applied_mapping = applied_mapping,
+    removed = removed,
+  }, nil
+end
+
+function handlers.ApplyDnsRefreshResult(msg)
+  local parsed, parse_err = parse_dns_refresh_msg(msg)
+  if parse_err then
+    return parse_err
+  end
+
+  local result, update_err = update_dns_refresh_state(parsed, msg)
+  if update_err then
+    return update_err
+  end
+
+  local host = parsed.host
   return codec.ok {
     schemaVersion = "1.0",
     host = host,
     applied = true,
     cacheInvalidation = {
       scope = "host",
-      removedEntries = removed,
+      removedEntries = result.removed,
       lastInvalidatedAt = state.cacheMeta.lastInvalidatedAt,
     },
     dnsProofState = state.dnsProofState[host],
@@ -2985,8 +3020,8 @@ function handlers.ApplyDnsRefreshResult(msg)
     hostPolicy = state.hostPolicies[host],
     sitePolicy = state.hostPolicies[host] and state.sitePolicies[state.hostPolicies[host].siteId] or nil,
     mapping = {
-      applied = applied_mapping ~= nil,
-      value = applied_mapping,
+      applied = result.applied_mapping ~= nil,
+      value = result.applied_mapping,
     },
   }
 end
