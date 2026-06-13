@@ -3407,10 +3407,10 @@ function handlers.GetAdmissionState(_msg)
   }
 end
 
-function handlers.ResolveRouteForHost(msg)
+local function parse_and_validate_route_request(msg)
   local ok, missing = validation.require_fields(msg, { "Host", "Path", "Method" })
   if not ok then
-    return codec.error("INVALID_INPUT", "Missing field", { missing = missing })
+    return nil, codec.error("INVALID_INPUT", "Missing field", { missing = missing })
   end
 
   local ok_extra, extras = validation.require_no_extras(msg, {
@@ -3432,69 +3432,57 @@ function handlers.ResolveRouteForHost(msg)
     "Signature",
   })
   if not ok_extra then
-    return codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
+    return nil, codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
   end
 
   local host, host_err = normalize_host(msg.Host, "Host")
   if not host then
-    return codec.error("INVALID_INPUT", host_err, { field = "Host" })
+    return nil, codec.error("INVALID_INPUT", host_err, { field = "Host" })
   end
   local path, path_err = normalize_path(msg.Path, "Path")
   if not path then
-    return codec.error("INVALID_INPUT", path_err, { field = "Path" })
+    return nil, codec.error("INVALID_INPUT", path_err, { field = "Path" })
   end
   local method, method_err = normalize_method(msg.Method, "Method")
   if not method then
-    return codec.error("INVALID_INPUT", method_err, { field = "Method" })
+    return nil, codec.error("INVALID_INPUT", method_err, { field = "Method" })
   end
 
   local node_id, node_err = parse_node_id(msg)
   if node_err then
-    return codec.error("INVALID_INPUT", node_err, { field = "Node-Id" })
+    return nil, codec.error("INVALID_INPUT", node_err, { field = "Node-Id" })
   end
 
-  local admission_decision, admission_reason = evaluate_admission(host)
-  if admission_decision == "deny" then
-    local request_id = read_request_id(msg)
-    local payload = {
-      schemaVersion = "1.0",
-      requestId = request_id,
-      decision = "deny",
-      reasonCode = admission_reason,
-      mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
-      host = host,
-      path = path,
-      method = method,
-      nodeId = node_id,
-      routeHint = {
-        actionHint = infer_action_hint(path, method),
-        source = "inferred",
-      },
-      cache = build_cache_payload(false, build_proof_payload(host), "route", "miss"),
-      proof = build_proof_payload(host),
-      admission = {
-        decision = admission_decision,
-        reasonCode = admission_reason,
-      },
-    }
-    return codec.ok(with_result_envelope(payload))
-  end
+  return { host = host, path = path, method = method, node_id = node_id }, nil
+end
 
-  local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
-  local mode, mode_fallback_reason = normalize_mode(requested_mode)
+local function build_denied_route_response(msg, host, path, method, node_id, admission_decision, admission_reason)
   local request_id = read_request_id(msg)
-  local cache_key = make_cache_key("route", host, path, method, mode)
-  local cached_entry, cache_state = get_cached_resolution(cache_key)
-  if cached_entry then
-    local cached_refresh = maybe_queue_refresh_from_access(
-      host,
-      cached_entry.proof,
-      cached_entry.hostKnown == true,
-      cache_state
-    )
-    return codec.ok(payload_from_cached_entry(cached_entry, request_id, node_id, cache_state, cached_refresh))
-  end
+  local payload = {
+    schemaVersion = "1.0",
+    requestId = request_id,
+    decision = "deny",
+    reasonCode = admission_reason,
+    mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
+    host = host,
+    path = path,
+    method = method,
+    nodeId = node_id,
+    routeHint = {
+      actionHint = infer_action_hint(path, method),
+      source = "inferred",
+    },
+    cache = build_cache_payload(false, build_proof_payload(host), "route", "miss"),
+    proof = build_proof_payload(host),
+    admission = {
+      decision = admission_decision,
+      reasonCode = admission_reason,
+    },
+  }
+  return codec.ok(with_result_envelope(payload))
+end
 
+local function perform_route_resolution(host, path, method, mode, mode_fallback_reason, request_id, node_id, cache_key)
   local host_policy = state.hostPolicies[host]
   local host_known = host_policy ~= nil
   local proof_payload = build_proof_payload(host)
@@ -3558,10 +3546,44 @@ function handlers.ResolveRouteForHost(msg)
   return codec.ok(with_result_envelope(payload))
 end
 
-function handlers.ResolveHostForNode(msg)
+function handlers.ResolveRouteForHost(msg)
+  local req, err = parse_and_validate_route_request(msg)
+  if err then
+    return err
+  end
+
+  local host = req.host
+  local path = req.path
+  local method = req.method
+  local node_id = req.node_id
+
+  local admission_decision, admission_reason = evaluate_admission(host)
+  if admission_decision == "deny" then
+    return build_denied_route_response(msg, host, path, method, node_id, admission_decision, admission_reason)
+  end
+
+  local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
+  local mode, mode_fallback_reason = normalize_mode(requested_mode)
+  local request_id = read_request_id(msg)
+  local cache_key = make_cache_key("route", host, path, method, mode)
+  local cached_entry, cache_state = get_cached_resolution(cache_key)
+  if cached_entry then
+    local cached_refresh = maybe_queue_refresh_from_access(
+      host,
+      cached_entry.proof,
+      cached_entry.hostKnown == true,
+      cache_state
+    )
+    return codec.ok(payload_from_cached_entry(cached_entry, request_id, node_id, cache_state, cached_refresh))
+  end
+
+  return perform_route_resolution(host, path, method, mode, mode_fallback_reason, request_id, node_id, cache_key)
+end
+
+local function parse_and_validate_host_request(msg)
   local host_input = msg.Host or msg.host
   if host_input == nil then
-    return codec.error("INVALID_INPUT", "Missing field", { missing = { "Host" } })
+    return nil, codec.error("INVALID_INPUT", "Missing field", { missing = { "Host" } })
   end
 
   local ok_extra, extras = validation.require_no_extras(msg, {
@@ -3584,55 +3606,43 @@ function handlers.ResolveHostForNode(msg)
     "Signature",
   })
   if not ok_extra then
-    return codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
+    return nil, codec.error("UNSUPPORTED_FIELD", "Unexpected fields", { unexpected = extras })
   end
 
   local host, host_err = normalize_host(host_input, "Host")
   if not host then
-    return codec.error("INVALID_INPUT", host_err, { field = "Host" })
+    return nil, codec.error("INVALID_INPUT", host_err, { field = "Host" })
   end
 
   local node_id, node_err = parse_node_id(msg)
   if node_err then
-    return codec.error("INVALID_INPUT", node_err, { field = "Node-Id" })
+    return nil, codec.error("INVALID_INPUT", node_err, { field = "Node-Id" })
   end
 
-  local admission_decision, admission_reason = evaluate_admission(host)
-  if admission_decision == "deny" then
-    local request_id = read_request_id(msg)
-    local payload = {
-      schemaVersion = "1.0",
-      requestId = request_id,
-      decision = "deny",
-      reasonCode = admission_reason,
-      mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
-      host = host,
-      nodeId = node_id,
-      cache = build_cache_payload(false, build_proof_payload(host), "host", "miss"),
-      proof = build_proof_payload(host),
-      admission = {
-        decision = admission_decision,
-        reasonCode = admission_reason,
-      },
-    }
-    return codec.ok(with_result_envelope(payload))
-  end
+  return { host = host, node_id = node_id }, nil
+end
 
-  local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
-  local mode, mode_fallback_reason = normalize_mode(requested_mode)
+local function build_denied_host_response(msg, host, node_id, admission_decision, admission_reason)
   local request_id = read_request_id(msg)
-  local cache_key = make_cache_key("host", host, nil, nil, mode)
-  local cached_entry, cache_state = get_cached_resolution(cache_key)
-  if cached_entry then
-    local cached_refresh = maybe_queue_refresh_from_access(
-      host,
-      cached_entry.proof,
-      cached_entry.hostKnown == true,
-      cache_state
-    )
-    return codec.ok(payload_from_cached_entry(cached_entry, request_id, node_id, cache_state, cached_refresh))
-  end
+  local payload = {
+    schemaVersion = "1.0",
+    requestId = request_id,
+    decision = "deny",
+    reasonCode = admission_reason,
+    mode = normalize_mode(msg["Policy-Mode"] or msg.PolicyMode),
+    host = host,
+    nodeId = node_id,
+    cache = build_cache_payload(false, build_proof_payload(host), "host", "miss"),
+    proof = build_proof_payload(host),
+    admission = {
+      decision = admission_decision,
+      reasonCode = admission_reason,
+    },
+  }
+  return codec.ok(with_result_envelope(payload))
+end
 
+local function perform_host_resolution(host, mode, mode_fallback_reason, request_id, node_id, cache_key)
   local host_policy = state.hostPolicies[host]
   local host_known = host_policy ~= nil
   local site_obj, process_obj = infer_site_process(host, host_policy)
@@ -3688,6 +3698,38 @@ function handlers.ResolveHostForNode(msg)
   })
 
   return codec.ok(with_result_envelope(payload))
+end
+
+function handlers.ResolveHostForNode(msg)
+  local req, err = parse_and_validate_host_request(msg)
+  if err then
+    return err
+  end
+
+  local host = req.host
+  local node_id = req.node_id
+
+  local admission_decision, admission_reason = evaluate_admission(host)
+  if admission_decision == "deny" then
+    return build_denied_host_response(msg, host, node_id, admission_decision, admission_reason)
+  end
+
+  local requested_mode = msg["Policy-Mode"] or msg.PolicyMode
+  local mode, mode_fallback_reason = normalize_mode(requested_mode)
+  local request_id = read_request_id(msg)
+  local cache_key = make_cache_key("host", host, nil, nil, mode)
+  local cached_entry, cache_state = get_cached_resolution(cache_key)
+  if cached_entry then
+    local cached_refresh = maybe_queue_refresh_from_access(
+      host,
+      cached_entry.proof,
+      cached_entry.hostKnown == true,
+      cache_state
+    )
+    return codec.ok(payload_from_cached_entry(cached_entry, request_id, node_id, cache_state, cached_refresh))
+  end
+
+  return perform_host_resolution(host, mode, mode_fallback_reason, request_id, node_id, cache_key)
 end
 
 map_count = function(tbl)
