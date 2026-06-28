@@ -113,7 +113,24 @@ def with_result_envelope(payload):
     return payload
 
 
+_cached_projection = None
+_cached_projection_signature = None
+
+
+def file_signature(path):
+    try:
+        stat = os.stat(path)
+        return (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+    except OSError:
+        return None
+
+
 def load_projection():
+    global _cached_projection, _cached_projection_signature
+    signature = (file_signature(STATE_FILE), file_signature(ENVELOPE_FILE))
+    if _cached_projection is not None and signature == _cached_projection_signature:
+        return _cached_projection
+
     state = load_json_file(STATE_FILE, {})
     envelope = load_json_file(ENVELOPE_FILE, {})
     entries = (((envelope or {}).get("payload") or {}).get("entries") or [])
@@ -132,9 +149,11 @@ def load_projection():
         if raw_entry.get("host") is not None:
             raw_hosts.append(raw_entry.get("host"))
         hosts = []
+        seen_hosts = set()
         for raw_host in raw_hosts:
             host = normalize_host(raw_host)
-            if host and host not in hosts:
+            if host and host not in seen_hosts:
+                seen_hosts.add(host)
                 hosts.append(host)
         if not hosts:
             continue
@@ -160,7 +179,7 @@ def load_projection():
                 continue
             host_map[host] = {"host": host, **entry_payload}
 
-    return {
+    projection = {
         "mode": state.get("mode") or "unknown",
         "reason": state.get("reason") or "",
         "updatedAt": state.get("updatedAt"),
@@ -183,6 +202,9 @@ def load_projection():
             "processTargets": process_targets,
         },
     }
+    _cached_projection = projection
+    _cached_projection_signature = signature
+    return projection
 
 
 def lookup_entry(entries, host):

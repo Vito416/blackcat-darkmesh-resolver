@@ -1,6 +1,7 @@
 -- Append-only audit stub for local testing.
 
 local Audit = {}
+local shell = require "ao.shared.shell"
 local records = {}
 local LOG_DIR = os.getenv "AUDIT_LOG_DIR" or "arweave/manifests"
 local MAX_IN_MEMORY = tonumber(os.getenv "AUDIT_MAX_RECORDS" or "1000")
@@ -9,7 +10,7 @@ local ROTATE_MAX = tonumber(os.getenv "AUDIT_ROTATE_MAX" or "1048576") -- bytes
 local RETAIN_FILES = tonumber(os.getenv "AUDIT_RETAIN_FILES" or "10") -- number of rotated files per stream
 
 local function ensure_dir(path)
-  os.execute(string.format('mkdir -p "%s"', path))
+  shell.mkdir_p(path)
 end
 
 local function is_array(tbl)

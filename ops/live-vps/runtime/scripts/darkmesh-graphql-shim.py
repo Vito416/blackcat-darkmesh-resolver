@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import tempfile
 import time
 import urllib.error
@@ -23,6 +24,11 @@ PROXY_UNSUPPORTED = os.environ.get("DARKMESH_GRAPHQL_SHIM_PROXY_UNSUPPORTED", "1
 CACHE_TTL_SEC = int(os.environ.get("DARKMESH_GRAPHQL_SHIM_CACHE_TTL_SEC", "86400"))
 REQUEST_TIMEOUT_SEC = float(os.environ.get("DARKMESH_GRAPHQL_SHIM_REQUEST_TIMEOUT_SEC", "15"))
 USER_AGENT = os.environ.get("DARKMESH_GRAPHQL_SHIM_USER_AGENT", "darkmesh-graphql-shim/1.0")
+MAX_REQUEST_BODY_BYTES = max(
+    1024, min(int(os.environ.get("DARKMESH_GRAPHQL_SHIM_MAX_BODY_BYTES", "262144")), 1048576)
+)
+MAX_TX_IDS = max(1, min(int(os.environ.get("DARKMESH_GRAPHQL_SHIM_MAX_TX_IDS", "100")), 1000))
+TX_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 GET_PROCESSES_QUERY = """
 query GetProcesses (
@@ -105,6 +111,8 @@ def owner_address_from_key(owner_key):
 
 
 def cache_path_for(txid):
+    if not isinstance(txid, str) or not TX_ID_PATTERN.fullmatch(txid):
+        raise ValueError("invalid_transaction_id")
     return CACHE_DIR / f"{txid}.json"
 
 
@@ -262,6 +270,9 @@ class GraphQLShimHandler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             length = 0
+        if length < 0 or length > MAX_REQUEST_BODY_BYTES:
+            json_response(self, HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": "request_too_large"})
+            return
         try:
             raw = self.rfile.read(length) if length > 0 else b"{}"
             body = json.loads(raw.decode("utf-8"))
@@ -286,6 +297,14 @@ class GraphQLShimHandler(BaseHTTPRequestHandler):
                 return
             json_response(self, HTTPStatus.OK, empty_transactions_response())
             return
+
+        if len(requested_ids) > MAX_TX_IDS or any(
+            not isinstance(txid, str) or not TX_ID_PATTERN.fullmatch(txid)
+            for txid in requested_ids
+        ):
+            json_response(self, HTTPStatus.BAD_REQUEST, {"error": "invalid_transaction_ids"})
+            return
+        requested_ids = list(dict.fromkeys(requested_ids))
 
         skip_tags = bool((body.get("variables") or {}).get("skipTags", False))
         skip_signature = bool((body.get("variables") or {}).get("skipSignature", False))

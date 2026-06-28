@@ -26,6 +26,7 @@ local RESPONSE_PATTERN = os.getenv "ARWEAVE_RESPONSE_PATTERN" or '^%s*%{"'
 local _, cjson_safe = pcall(require, "cjson.safe")
 local cjson = cjson_safe or require "cjson" -- required dependency
 local schema = require "ao.shared.schema"
+local shell = require "ao.shared.shell"
 local openssl_ok, openssl = pcall(require, "openssl")
 local sodium_ok, sodium = pcall(require, "sodium")
 if not sodium_ok then
@@ -38,7 +39,7 @@ local function next_tx()
 end
 
 local function ensure_dir(path)
-  os.execute(string.format('mkdir -p "%s"', path))
+  return shell.mkdir_p(path)
 end
 
 local function bin_to_hex(bytes)
@@ -55,19 +56,26 @@ local function sha256(str)
   elseif sodium_ok and sodium.crypto_hash_sha256 then
     return bin_to_hex(sodium.crypto_hash_sha256(str))
   else
-    local r = io.popen(
-      'printf %s "'
-        .. str:gsub('"', '\\"')
-        .. '" | openssl dgst -sha256 -binary 2>/dev/null | xxd -p',
-      "r"
-    )
+    local tmp = os.tmpname()
+    local f = io.open(tmp, "wb")
+    if not f then
+      return nil
+    end
+    f:write(str)
+    f:close()
+    local r = shell.popen({ "openssl", "dgst", "-sha256", "-r", tmp }, "r", {
+      stderr_to_null = true,
+    })
     if r then
       local out = r:read "*a" or ""
       r:close()
-      out = out:gsub("%s+", "")
-      if #out > 0 then
-        return out
+      os.remove(tmp)
+      local hash = out:match "^(%x+)"
+      if hash and #hash == 64 then
+        return hash:lower()
       end
+    else
+      os.remove(tmp)
     end
   end
   return nil
@@ -91,25 +99,65 @@ end
 local function http_post(serialized, tx)
   ensure_dir(REQUEST_LOG)
   local response_path = string.format("%s/%s-response.json", REQUEST_LOG, tx)
-  local auth_header = API_KEY and (' -H "Authorization: Bearer ' .. API_KEY .. '"') or ""
-  local signer_header = SIGNER and (' -H "' .. HTTP_SIGNER_HEADER .. ": " .. SIGNER .. '"') or ""
-  local curl_fmt = table.concat({
-    'echo %q | curl -s -o "%s" -w "%%{http_code}"',
-    '-H "Content-Type: application/json"%s%s',
-    '--max-time %d -X POST "%s" --data-binary @-',
-  }, " ")
+  local request_path = os.tmpname() .. ".json"
+  local request_file = io.open(request_path, "wb")
+  if not request_file then
+    return nil, response_path
+  end
+  request_file:write(serialized)
+  request_file:close()
+
+  local function safe_header(name, value)
+    if not value or value == "" then
+      return nil
+    end
+    if not tostring(name):match "^[%w-]+$" or tostring(value):find("[\r\n]") then
+      return nil
+    end
+    return tostring(name) .. ": " .. tostring(value)
+  end
+
+  local args = {
+    "curl",
+    "-sS",
+    "-o",
+    response_path,
+    "-w",
+    "%{http_code}",
+    "-H",
+    "Content-Type: application/json",
+  }
+  local auth_header = safe_header("Authorization", API_KEY and ("Bearer " .. API_KEY) or nil)
+  local signer_header = safe_header(HTTP_SIGNER_HEADER, SIGNER)
+  if API_KEY and not auth_header then
+    os.remove(request_path)
+    return nil, response_path
+  end
+  if SIGNER and not signer_header then
+    os.remove(request_path)
+    return nil, response_path
+  end
+  if auth_header then
+    args[#args + 1] = "-H"
+    args[#args + 1] = auth_header
+  end
+  if signer_header then
+    args[#args + 1] = "-H"
+    args[#args + 1] = signer_header
+  end
+  args[#args + 1] = "--max-time"
+  args[#args + 1] = tostring(math.max(1, math.min(tonumber(HTTP_TIMEOUT) or 10, 120)))
+  args[#args + 1] = "-X"
+  args[#args + 1] = "POST"
+  args[#args + 1] = "--data-binary"
+  args[#args + 1] = "@" .. request_path
+  args[#args + 1] = "--"
+  args[#args + 1] = ENDPOINT or ""
+
   local status
-  for attempt = 1, HTTP_RETRIES do
-    local cmd = string.format(
-      curl_fmt,
-      serialized,
-      response_path,
-      auth_header,
-      signer_header,
-      HTTP_TIMEOUT,
-      ENDPOINT or ""
-    )
-    local pipe = io.popen(cmd, "r")
+  local retries = math.max(1, math.min(math.floor(tonumber(HTTP_RETRIES) or 3), 10))
+  for attempt = 1, retries do
+    local pipe = shell.popen(args, "r", { stderr_to_null = true })
     if pipe then
       status = pipe:read "*a"
       pipe:close()
@@ -121,11 +169,13 @@ local function http_post(serialized, tx)
         break
       end
     end
-    if attempt < HTTP_RETRIES then
+    if attempt < retries then
       local jitter = math.random() * 0.5 + 0.75 -- 0.75-1.25x
-      os.execute(string.format("sleep %.3f", (HTTP_BACKOFF_MS * jitter) / 1000))
+      local delay = math.max(0, math.min(((tonumber(HTTP_BACKOFF_MS) or 200) * jitter) / 1000, 30))
+      shell.run({ "sleep", string.format("%.3f", delay) }, { quiet = true })
     end
   end
+  os.remove(request_path)
   return status, response_path
 end
 

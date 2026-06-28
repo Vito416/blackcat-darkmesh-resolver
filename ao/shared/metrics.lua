@@ -14,6 +14,7 @@ local meta = {}
 local since_flush = 0
 local last_flush = os.time()
 local timer = require "ao.shared.timer"
+local shell = require "ao.shared.shell"
 local lfs_ok, lfs = pcall(require, "lfs")
 local started = false
 
@@ -33,7 +34,7 @@ Metrics.register = register
 local function ensure_dir(path)
   local dir = path:match "(.+)/[^/]+$"
   if dir then
-    os.execute(string.format('mkdir -p "%s"', dir))
+    shell.mkdir_p(dir)
   end
 end
 
@@ -61,7 +62,10 @@ local function enforce_prom_mode(path)
   if not PROM_MODE or PROM_MODE == "" then
     return
   end
-  os.execute(string.format('chmod %s "%s"', PROM_MODE, path))
+  if not tostring(PROM_MODE):match "^0?[0-7][0-7][0-7]$" then
+    return
+  end
+  shell.run({ "chmod", PROM_MODE, "--", path }, { quiet = true })
 end
 
 function Metrics.inc(name, value)

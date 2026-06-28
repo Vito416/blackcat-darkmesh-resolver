@@ -179,6 +179,7 @@ local RESPONSE_PATTERN = os.getenv "ARWEAVE_RESPONSE_PATTERN" or '^%s*%{"'
 local _, cjson_safe = pcall(require, "cjson.safe")
 local cjson = cjson_safe or require "cjson" -- required dependency
 local schema = require "ao.shared.schema"
+local shell = require "ao.shared.shell"
 local openssl_ok, openssl = pcall(require, "openssl")
 local sodium_ok, sodium = pcall(require, "sodium")
 if not sodium_ok then
@@ -191,7 +192,7 @@ local function next_tx()
 end
 
 local function ensure_dir(path)
-  os.execute(string.format('mkdir -p "%s"', path))
+  return shell.mkdir_p(path)
 end
 
 local function bin_to_hex(bytes)
@@ -208,19 +209,26 @@ local function sha256(str)
   elseif sodium_ok and sodium.crypto_hash_sha256 then
     return bin_to_hex(sodium.crypto_hash_sha256(str))
   else
-    local r = io.popen(
-      'printf %s "'
-        .. str:gsub('"', '\\"')
-        .. '" | openssl dgst -sha256 -binary 2>/dev/null | xxd -p',
-      "r"
-    )
+    local tmp = os.tmpname()
+    local f = io.open(tmp, "wb")
+    if not f then
+      return nil
+    end
+    f:write(str)
+    f:close()
+    local r = shell.popen({ "openssl", "dgst", "-sha256", "-r", tmp }, "r", {
+      stderr_to_null = true,
+    })
     if r then
       local out = r:read "*a" or ""
       r:close()
-      out = out:gsub("%s+", "")
-      if #out > 0 then
-        return out
+      os.remove(tmp)
+      local hash = out:match "^(%x+)"
+      if hash and #hash == 64 then
+        return hash:lower()
       end
+    else
+      os.remove(tmp)
     end
   end
   return nil
@@ -244,25 +252,65 @@ end
 local function http_post(serialized, tx)
   ensure_dir(REQUEST_LOG)
   local response_path = string.format("%s/%s-response.json", REQUEST_LOG, tx)
-  local auth_header = API_KEY and (' -H "Authorization: Bearer ' .. API_KEY .. '"') or ""
-  local signer_header = SIGNER and (' -H "' .. HTTP_SIGNER_HEADER .. ": " .. SIGNER .. '"') or ""
-  local curl_fmt = table.concat({
-    'echo %q | curl -s -o "%s" -w "%%{http_code}"',
-    '-H "Content-Type: application/json"%s%s',
-    '--max-time %d -X POST "%s" --data-binary @-',
-  }, " ")
+  local request_path = os.tmpname() .. ".json"
+  local request_file = io.open(request_path, "wb")
+  if not request_file then
+    return nil, response_path
+  end
+  request_file:write(serialized)
+  request_file:close()
+
+  local function safe_header(name, value)
+    if not value or value == "" then
+      return nil
+    end
+    if not tostring(name):match "^[%w-]+$" or tostring(value):find("[\r\n]") then
+      return nil
+    end
+    return tostring(name) .. ": " .. tostring(value)
+  end
+
+  local args = {
+    "curl",
+    "-sS",
+    "-o",
+    response_path,
+    "-w",
+    "%{http_code}",
+    "-H",
+    "Content-Type: application/json",
+  }
+  local auth_header = safe_header("Authorization", API_KEY and ("Bearer " .. API_KEY) or nil)
+  local signer_header = safe_header(HTTP_SIGNER_HEADER, SIGNER)
+  if API_KEY and not auth_header then
+    os.remove(request_path)
+    return nil, response_path
+  end
+  if SIGNER and not signer_header then
+    os.remove(request_path)
+    return nil, response_path
+  end
+  if auth_header then
+    args[#args + 1] = "-H"
+    args[#args + 1] = auth_header
+  end
+  if signer_header then
+    args[#args + 1] = "-H"
+    args[#args + 1] = signer_header
+  end
+  args[#args + 1] = "--max-time"
+  args[#args + 1] = tostring(math.max(1, math.min(tonumber(HTTP_TIMEOUT) or 10, 120)))
+  args[#args + 1] = "-X"
+  args[#args + 1] = "POST"
+  args[#args + 1] = "--data-binary"
+  args[#args + 1] = "@" .. request_path
+  args[#args + 1] = "--"
+  args[#args + 1] = ENDPOINT or ""
+
   local status
-  for attempt = 1, HTTP_RETRIES do
-    local cmd = string.format(
-      curl_fmt,
-      serialized,
-      response_path,
-      auth_header,
-      signer_header,
-      HTTP_TIMEOUT,
-      ENDPOINT or ""
-    )
-    local pipe = io.popen(cmd, "r")
+  local retries = math.max(1, math.min(math.floor(tonumber(HTTP_RETRIES) or 3), 10))
+  for attempt = 1, retries do
+    local pipe = shell.popen(args, "r", { stderr_to_null = true })
     if pipe then
       status = pipe:read "*a"
       pipe:close()
@@ -274,11 +322,13 @@ local function http_post(serialized, tx)
         break
       end
     end
-    if attempt < HTTP_RETRIES then
+    if attempt < retries then
       local jitter = math.random() * 0.5 + 0.75 -- 0.75-1.25x
-      os.execute(string.format("sleep %.3f", (HTTP_BACKOFF_MS * jitter) / 1000))
+      local delay = math.max(0, math.min(((tonumber(HTTP_BACKOFF_MS) or 200) * jitter) / 1000, 30))
+      shell.run({ "sleep", string.format("%.3f", delay) }, { quiet = true })
     end
   end
+  os.remove(request_path)
   return status, response_path
 end
 
@@ -526,6 +576,7 @@ package.preload["ao.shared.assets"] = function()
   local loaded, err = load([====[-- Asset helpers: generate responsive variants and minimal CDN invalidation hooks.
 
 local Assets = {}
+local shell = require "ao.shared.shell"
 
 local DEFAULT_SIZES = { 320, 640, 960, 1280, 1920 }
 local DEFAULT_FORMATS = { "avif", "webp", "jpg" }
@@ -617,10 +668,7 @@ function Assets.cdn_invalidate(paths)
   local endpoint = os.getenv "CDN_PURGE_URL"
   for _, path in ipairs(paths) do
     if endpoint and endpoint ~= "" then
-      os.execute(string.format("curl -s -X PURGE %s%s >/dev/null 2>&1", endpoint, path))
-    else
-      -- fallback: no-op echo
-      os.execute(string.format('echo "PURGE %s" >/dev/null', path))
+      shell.run({ "curl", "-sS", "-X", "PURGE", "--", endpoint .. path }, { quiet = true })
     end
     purged = purged + 1
   end
@@ -639,6 +687,7 @@ package.preload["ao.shared.audit"] = function()
   local loaded, err = load([====[-- Append-only audit stub for local testing.
 
 local Audit = {}
+local shell = require "ao.shared.shell"
 local records = {}
 local LOG_DIR = os.getenv "AUDIT_LOG_DIR" or "arweave/manifests"
 local MAX_IN_MEMORY = tonumber(os.getenv "AUDIT_MAX_RECORDS" or "1000")
@@ -647,7 +696,7 @@ local ROTATE_MAX = tonumber(os.getenv "AUDIT_ROTATE_MAX" or "1048576") -- bytes
 local RETAIN_FILES = tonumber(os.getenv "AUDIT_RETAIN_FILES" or "10") -- number of rotated files per stream
 
 local function ensure_dir(path)
-  os.execute(string.format('mkdir -p "%s"', path))
+  shell.mkdir_p(path)
 end
 
 local function is_array(tbl)
@@ -822,6 +871,7 @@ package.preload["ao.shared.auth"] = function()
 
 local jwt_ok, jwt = pcall(require, "ao.shared.jwt")
 local metrics_ok, metrics = pcall(require, "ao.shared.metrics")
+local shell = require "ao.shared.shell"
 
 local Auth = {}
 local os_time = os.time
@@ -1229,21 +1279,27 @@ function Auth.require_signature(msg)
         f:write(target)
         f:close()
       end
-      local cmd = string.format(
-        "openssl pkeyutl -verify -pubin -inkey %q -rawin -in %q -sigfile %q 2>/dev/null",
-        SIG_PUBLIC,
-        tmp,
-        tmp .. ".sig"
-      )
       local sf = io.open(tmp .. ".sig", "w")
       if sf then
         sf:write(sig)
         sf:close()
       end
-      local ok = os.execute(cmd)
+      local ok, reason, code = shell.run({
+        "openssl",
+        "pkeyutl",
+        "-verify",
+        "-pubin",
+        "-inkey",
+        SIG_PUBLIC,
+        "-rawin",
+        "-in",
+        tmp,
+        "-sigfile",
+        tmp .. ".sig",
+      }, { quiet = true })
       os.remove(tmp)
       os.remove(tmp .. ".sig")
-      if ok == true or ok == 0 then
+      if shell.succeeded(ok, reason, code) then
         return true
       end
     end
@@ -2118,6 +2174,7 @@ local meta = {}
 local since_flush = 0
 local last_flush = os.time()
 local timer = require "ao.shared.timer"
+local shell = require "ao.shared.shell"
 local lfs_ok, lfs = pcall(require, "lfs")
 local started = false
 
@@ -2137,7 +2194,7 @@ Metrics.register = register
 local function ensure_dir(path)
   local dir = path:match "(.+)/[^/]+$"
   if dir then
-    os.execute(string.format('mkdir -p "%s"', dir))
+    shell.mkdir_p(dir)
   end
 end
 
@@ -2165,7 +2222,10 @@ local function enforce_prom_mode(path)
   if not PROM_MODE or PROM_MODE == "" then
     return
   end
-  os.execute(string.format('chmod %s "%s"', PROM_MODE, path))
+  if not tostring(PROM_MODE):match "^0?[0-7][0-7][0-7]$" then
+    return
+  end
+  shell.run({ "chmod", PROM_MODE, "--", path }, { quiet = true })
 end
 
 function Metrics.inc(name, value)
@@ -2507,6 +2567,7 @@ package.preload["ao.shared.schema"] = function()
 -- uses that; otherwise falls back to the embedded validator below.
 
 local Schema = {}
+local shell = require "ao.shared.shell"
 local SCHEMA_MODE = os.getenv "SCHEMA_VALIDATOR" or "auto" -- auto|python|embedded
 
 -- Schemas embedded as Lua tables (converted from schemas/*.json)
@@ -2823,8 +2884,14 @@ end
 
 -- Python/jsonschema validator (optional). Returns nil if not usable.
 function Schema.validate_python(schema_name, value)
-  local has_py = os.execute 'python3 -c "import jsonschema" >/dev/null 2>&1'
-  if has_py ~= true and has_py ~= 0 then
+  if type(schema_name) ~= "string" or not schema_name:match "^[%w][%w_.-]*$" then
+    return nil, "invalid_schema_name"
+  end
+  local has_py, has_py_reason, has_py_code = shell.run(
+    { "python3", "-c", "import jsonschema" },
+    { quiet = true }
+  )
+  if not shell.succeeded(has_py, has_py_reason, has_py_code) then
     return nil, "python_jsonschema_missing"
   end
   local schema_path = "schemas/" .. schema_name .. ".schema.json"
@@ -2878,27 +2945,25 @@ function Schema.validate_python(schema_name, value)
   end
   jf:write(json_encode(value))
   jf:close()
-  local cmd = string.format(
-    [[python3 - <<'PY'
-import json,sys,jsonschema
-with open(%q) as f: schema=json.load(f)
-with open(%q) as f: inst=json.load(f)
+  local validator = [[import json,sys,jsonschema
+with open(sys.argv[1]) as f: schema=json.load(f)
+with open(sys.argv[2]) as f: inst=json.load(f)
 try:
  jsonschema.validate(inst, schema)
  sys.exit(0)
 except jsonschema.ValidationError:
- sys.exit(1)
-PY]],
-    schema_path,
-    tmp
+ sys.exit(1)]]
+  local ok, reason, code = shell.run(
+    { "python3", "-c", validator, schema_path, tmp },
+    { quiet = true }
   )
-  local ok = os.execute(cmd)
   os.remove(tmp)
-  if ok == 0 or ok == true then
+  local exit_code = shell.exit_code(ok, reason, code)
+  if exit_code == 0 then
     return true
   end
   -- If validation fails, treat as schema error; otherwise fallback
-  if ok == 256 or ok == false then
+  if exit_code == 1 then
     return false, { "python_validator_failed" }
   end
   return nil, "python_validator_unavailable"
@@ -3104,6 +3169,85 @@ end
 
 return SEO
 ]====], "ao.shared.seo")
+  if not loaded then error(err) end
+  local ret = loaded()
+  if ret ~= nil then return ret end
+end
+
+
+package.preload["ao.shared.shell"] = function()
+  local loaded, err = load([====[-- Minimal POSIX shell wrapper. Every argument is quoted independently.
+
+local Shell = {}
+
+function Shell.quote(value)
+  local text = tostring(value or "")
+  if text:find("\0", 1, true) then
+    return nil, "shell_argument_contains_nul"
+  end
+  return "'" .. text:gsub("'", "'\\''") .. "'"
+end
+
+function Shell.command(argv, opts)
+  if type(argv) ~= "table" or #argv == 0 then
+    return nil, "shell_command_missing"
+  end
+  local parts = {}
+  for _, value in ipairs(argv) do
+    local quoted, err = Shell.quote(value)
+    if not quoted then
+      return nil, err
+    end
+    parts[#parts + 1] = quoted
+  end
+  local command = table.concat(parts, " ")
+  if opts and opts.quiet then
+    command = command .. " >/dev/null 2>&1"
+  elseif opts and opts.stderr_to_null then
+    command = command .. " 2>/dev/null"
+  end
+  return command
+end
+
+function Shell.run(argv, opts)
+  local command, err = Shell.command(argv, opts)
+  if not command then
+    return false, err
+  end
+  return os.execute(command)
+end
+
+function Shell.popen(argv, mode, opts)
+  local command, err = Shell.command(argv, opts)
+  if not command then
+    return nil, err
+  end
+  return io.popen(command, mode or "r")
+end
+
+function Shell.exit_code(status, reason, code)
+  if status == true then
+    return 0
+  end
+  if type(status) == "number" then
+    return status > 255 and math.floor(status / 256) or status
+  end
+  if status == nil and reason == "exit" and type(code) == "number" then
+    return code
+  end
+  return nil
+end
+
+function Shell.succeeded(status, reason, code)
+  return Shell.exit_code(status, reason, code) == 0
+end
+
+function Shell.mkdir_p(path)
+  return Shell.run({ "mkdir", "-p", "--", path }, { quiet = true })
+end
+
+return Shell
+]====], "ao.shared.shell")
   if not loaded then error(err) end
   local ret = loaded()
   if ret ~= nil then return ret end

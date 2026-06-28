@@ -1,6 +1,7 @@
 -- Asset helpers: generate responsive variants and minimal CDN invalidation hooks.
 
 local Assets = {}
+local shell = require "ao.shared.shell"
 
 local DEFAULT_SIZES = { 320, 640, 960, 1280, 1920 }
 local DEFAULT_FORMATS = { "avif", "webp", "jpg" }
@@ -92,10 +93,7 @@ function Assets.cdn_invalidate(paths)
   local endpoint = os.getenv "CDN_PURGE_URL"
   for _, path in ipairs(paths) do
     if endpoint and endpoint ~= "" then
-      os.execute(string.format("curl -s -X PURGE %s%s >/dev/null 2>&1", endpoint, path))
-    else
-      -- fallback: no-op echo
-      os.execute(string.format('echo "PURGE %s" >/dev/null', path))
+      shell.run({ "curl", "-sS", "-X", "PURGE", "--", endpoint .. path }, { quiet = true })
     end
     purged = purged + 1
   end

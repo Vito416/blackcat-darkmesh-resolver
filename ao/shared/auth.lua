@@ -3,6 +3,7 @@
 
 local jwt_ok, jwt = pcall(require, "ao.shared.jwt")
 local metrics_ok, metrics = pcall(require, "ao.shared.metrics")
+local shell = require "ao.shared.shell"
 
 local Auth = {}
 local os_time = os.time
@@ -410,21 +411,27 @@ function Auth.require_signature(msg)
         f:write(target)
         f:close()
       end
-      local cmd = string.format(
-        "openssl pkeyutl -verify -pubin -inkey %q -rawin -in %q -sigfile %q 2>/dev/null",
-        SIG_PUBLIC,
-        tmp,
-        tmp .. ".sig"
-      )
       local sf = io.open(tmp .. ".sig", "w")
       if sf then
         sf:write(sig)
         sf:close()
       end
-      local ok = os.execute(cmd)
+      local ok, reason, code = shell.run({
+        "openssl",
+        "pkeyutl",
+        "-verify",
+        "-pubin",
+        "-inkey",
+        SIG_PUBLIC,
+        "-rawin",
+        "-in",
+        tmp,
+        "-sigfile",
+        tmp .. ".sig",
+      }, { quiet = true })
       os.remove(tmp)
       os.remove(tmp .. ".sig")
-      if ok == true or ok == 0 then
+      if shell.succeeded(ok, reason, code) then
         return true
       end
     end

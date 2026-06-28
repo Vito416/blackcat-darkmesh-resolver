@@ -92,6 +92,32 @@ local last_persist_epoch = 0
 local refresh_state_mutated = false
 local request_allows_refresh_queue_mutation = false
 local openssl_ok, openssl = pcall(require, "openssl")
+local handler_strip_fields = {
+  Nonce = true,
+  nonce = true,
+  ts = true,
+  timestamp = true,
+  Timestamp = true,
+  ["X-Timestamp"] = true,
+  Signature = true,
+  signature = true,
+  ["Signature-Ref"] = true,
+  Authorization = true,
+  authorization = true,
+  auth = true,
+  jwt = true,
+  JWT = true,
+  token = true,
+  ["Device-Token"] = true,
+  deviceToken = true,
+  device_token = true,
+  device = true,
+  ["Actor-Id"] = true,
+  Subject = true,
+  Tenant = true,
+  ["Tenant-Id"] = true,
+  jwt_claims = true,
+}
 
 local state = persist.load("resolver_state", {
   policyMode = "off", -- off|observe|soft|enforce
@@ -156,6 +182,16 @@ end
 
 local function plus_seconds_iso(seconds)
   return os.date("!%Y-%m-%dT%H:%M:%SZ", os.time() + math.max(0, tonumber(seconds) or 0))
+end
+
+local function sanitize_handler_message(msg)
+  local out = {}
+  for key, value in pairs(msg or {}) do
+    if not handler_strip_fields[key] then
+      out[key] = value
+    end
+  end
+  return out
 end
 
 local function trim(text)
@@ -3789,39 +3825,89 @@ local function route(msg)
     return codec.error("FORBIDDEN", role_err)
   end
 
-  local request_id = read_request_id(msg)
-  local scope_host = tostring(msg.Host or msg.host or "")
-  local scope_path = tostring(msg.Path or msg.path or "")
-  local scope_method = string.upper(tostring(msg.Method or msg.method or ""))
+  -- Auth/transport metadata is needed for enforcement, but handlers should not
+  -- have to whitelist it explicitly in every require_no_extras() contract.
+  local handler_msg = sanitize_handler_message(msg)
+
+  local request_id = read_request_id(handler_msg)
+  local scope_host = tostring(handler_msg.Host or handler_msg.host or "")
+  local scope_path = tostring(handler_msg.Path or handler_msg.path or "")
+  local scope_method = string.upper(tostring(handler_msg.Method or handler_msg.method or ""))
   local idem_key = nil
   if request_id ~= "" then
-    idem_key = table.concat({ request_id, tostring(msg.Action), scope_host, scope_path, scope_method }, "|")
+    idem_key =
+      table.concat({ request_id, tostring(handler_msg.Action), scope_host, scope_path, scope_method }, "|")
     local seen = idem.check(idem_key)
     if seen then
       return seen
     end
   end
 
-  local handler = handlers[msg.Action]
+  local handler = handlers[handler_msg.Action]
   if not handler then
-    return codec.unknown_action(msg.Action)
+    return codec.unknown_action(handler_msg.Action)
   end
 
   refresh_state_mutated = false
   local previous_refresh_mutation_flag = request_allows_refresh_queue_mutation
   request_allows_refresh_queue_mutation = requires_auth or ALLOW_PUBLIC_READ_REFRESH_QUEUE
-  local resp = handler(msg)
+  local resp = handler(handler_msg)
   request_allows_refresh_queue_mutation = previous_refresh_mutation_flag
-  metrics.inc("resolver." .. msg.Action .. ".count")
+  metrics.inc("resolver." .. handler_msg.Action .. ".count")
   metrics.tick()
   if idem_key ~= nil then
     idem.record(idem_key, resp)
   end
-  maybe_persist_state(mutating_actions[msg.Action] == true or refresh_state_mutated)
+  maybe_persist_state(mutating_actions[handler_msg.Action] == true or refresh_state_mutated)
   return resp
 end
 
 local cjson_ok, cjson = pcall(require, "cjson.safe")
+
+local function is_array(value)
+  if type(value) ~= "table" then
+    return false
+  end
+  local i = 0
+  for _ in pairs(value) do
+    i = i + 1
+    if value[i] == nil then
+      return false
+    end
+  end
+  return true
+end
+
+local function fallback_json_encode(value)
+  local value_type = type(value)
+  if value_type == "nil" then
+    return "null"
+  end
+  if value_type == "boolean" then
+    return value and "true" or "false"
+  end
+  if value_type == "number" then
+    return tostring(value)
+  end
+  if value_type == "string" then
+    return string.format("%q", value)
+  end
+  if value_type == "table" then
+    if is_array(value) then
+      local parts = {}
+      for _, item in ipairs(value) do
+        parts[#parts + 1] = fallback_json_encode(item)
+      end
+      return "[" .. table.concat(parts, ",") .. "]"
+    end
+    local parts = {}
+    for key, item in pairs(value) do
+      parts[#parts + 1] = string.format("%q:%s", tostring(key), fallback_json_encode(item))
+    end
+    return "{" .. table.concat(parts, ",") .. "}"
+  end
+  return '"<unsupported>"'
+end
 
 local function encode_json(value)
   if cjson_ok and type(cjson) == "table" and type(cjson.encode) == "function" then
@@ -3830,7 +3916,86 @@ local function encode_json(value)
       return encoded
     end
   end
-  return tostring(value)
+  return fallback_json_encode(value)
+end
+
+local function emit_response_json(json_text)
+  local bridge = type(_G) == "table" and _G.__dm_emit_output or nil
+  if type(bridge) == "function" then
+    local ok_bridge, bridge_result = pcall(bridge, json_text)
+    if ok_bridge and type(bridge_result) == "string" then
+      return bridge_result
+    end
+  end
+  pcall(function()
+    if type(print) == "function" then
+      print(json_text)
+    end
+  end)
+  return json_text
+end
+
+local function resolve_reply_target(msg, tags)
+  local target =
+    msg.From or
+    msg.from or
+    msg["Reply-To"] or
+    msg["ReplyTo"] or
+    msg.replyTo or
+    tag_value(tags, "Reply-To") or
+    tag_value(tags, "ReplyTo")
+  if type(target) == "string" and target ~= "" then
+    return target
+  end
+  return nil
+end
+
+local function safe_send(payload)
+  if type(Send) ~= "function" then
+    return false
+  end
+  local ok = pcall(function()
+    Send(payload)
+  end)
+  return ok
+end
+
+local function structured_output_result(json_text)
+  if type(ao) == "table" and type(ao.result) == "function" then
+    return ao.result({
+      Output = {
+        data = json_text,
+        prompt = type(Prompt) == "function" and Prompt() or nil,
+        print = true,
+      },
+      Messages = {},
+      Spawns = {},
+      Assignments = {},
+    })
+  end
+  return json_text
+end
+
+local function trace_resolver_route(label, msg)
+  if type(_G) ~= "table" or not _G.__dm_trace_resolver_route then
+    return
+  end
+  local action = nil
+  pcall(function()
+    local normalized = enrich_message(msg or {})
+    action = normalized.Action
+  end)
+  local line = "__DM_TRACE_RESOLVER_ROUTE__ " .. tostring(label) .. " action=" .. tostring(action)
+  pcall(function()
+    if type(io) == "table" and type(io.stderr) == "table" and type(io.stderr.write) == "function" then
+      io.stderr:write(line .. "\n")
+    end
+  end)
+  pcall(function()
+    if type(print) == "function" then
+      print(line)
+    end
+  end)
 end
 
 local function tag_value(tags, name)
@@ -4089,11 +4254,25 @@ end
 
 local function handle_resolver_action(msg)
   local normalized = enrich_message(msg or {})
+  trace_resolver_route("handle_resolver_action", normalized)
   local ok_route, route_result = pcall(route, normalized)
   local resp = ok_route and route_result
     or codec.error("HANDLER_CRASH", tostring(route_result or "resolver_handler_crash"))
-  -- Return structured response so AOS runtime can encode it in-process.
-  return resp
+  local json_text = encode_json(resp)
+  local reply_target = resolve_reply_target(msg or {}, normalized.Tags)
+  if reply_target then
+    safe_send {
+      Target = reply_target,
+      Action = "Resolver-Command-Result",
+      ["Resolver-Action"] = normalized.Action,
+      ["Request-Id"] = normalized["Request-Id"],
+      ["Read-Contract-Version"] = "resolver-reply-message.v1",
+      ["Content-Type"] = "application/json",
+      Data = json_text,
+    }
+  end
+  emit_response_json(json_text)
+  return structured_output_result(json_text)
 end
 
 local function is_resolver_action(msg)
@@ -4131,6 +4310,7 @@ local function ensure_resolver_evaluate_wrapped(handlers_api)
     original_handlers_evaluate = api.evaluate
     api.evaluate = function(msg, env)
       if is_resolver_action(msg) then
+        trace_resolver_route("wrapped_evaluate", msg)
         return handle_resolver_action(msg)
       end
       return original_handlers_evaluate(msg, env)
@@ -4163,21 +4343,95 @@ local function ensure_resolver_handler_registered()
   return true
 end
 
-ensure_resolver_handler_registered()
+-- Default to eager wrapper registration so resolver actions are wired on
+-- runtime profiles that invoke global Handle/handle or Handlers.handle paths.
+-- Keep an explicit opt-out for lab experiments.
+local eager_resolver_wrappers_enabled = true
+if type(_G) == "table" and _G.__dm_disable_eager_resolver_wrappers == true then
+  eager_resolver_wrappers_enabled = false
+end
+
+-- Late process.handle rebinding has proven replay-sensitive on the current
+-- AO runtime path. Keep it opt-in for focused lab experiments only.
+local eager_resolver_process_handle_wrap_enabled = false
+if type(_G) == "table" and _G.__dm_enable_resolver_process_handle_wrap == true then
+  eager_resolver_process_handle_wrap_enabled = true
+end
 
 local function fallback_handle(msg)
   ensure_resolver_handler_registered()
+  trace_resolver_route("fallback_handle_pre", msg)
   if is_resolver_action(msg) then
+    trace_resolver_route("fallback_handle", msg)
     return handle_resolver_action(msg)
   end
   return nil
 end
 
-local previous_Handle = _G.Handle
-local previous_handle = _G.handle
+if type(_G) == "table" then
+  _G.__dm_bootstrap_resolver_evaluate_wrapper = function()
+    local handlers_api = resolve_handlers_api()
+    if type(handlers_api) ~= "table" or type(handlers_api.evaluate) ~= "function" then
+      return false
+    end
+    return ensure_resolver_evaluate_wrapped(handlers_api)
+  end
+  _G.__dm_resolver_handle_action = function(msg)
+    if not is_resolver_action(msg) then
+      return nil
+    end
+    trace_resolver_route("external_handle_action", msg)
+    return handle_resolver_action(msg)
+  end
+  _G.__dm_resolver_inline_route = function(msg)
+    ensure_resolver_handler_registered()
+    if is_resolver_action(msg) then
+      trace_resolver_route("inline_route", msg)
+      return handle_resolver_action(msg)
+    end
+    return nil
+  end
+end
+
+local resolver_process_handle_wrapped = false
+local original_process_handle = nil
+
+local function ensure_resolver_process_handle_wrapped()
+  if resolver_process_handle_wrapped then
+    return true
+  end
+  if type(process) ~= "table" or type(process.handle) ~= "function" then
+    return false
+  end
+  original_process_handle = process.handle
+  process.handle = function(msg, env)
+    local routed = fallback_handle(msg)
+    if routed ~= nil then
+      trace_resolver_route("process_handle_wrapper", msg)
+      return routed
+    end
+    return original_process_handle(msg, env)
+  end
+  resolver_process_handle_wrapped = true
+  return true
+end
+
+if eager_resolver_wrappers_enabled then
+  ensure_resolver_handler_registered()
+  if eager_resolver_process_handle_wrap_enabled then
+    ensure_resolver_process_handle_wrapped()
+  end
+end
+
+local previous_Handle = nil
+local previous_handle = nil
+if eager_resolver_wrappers_enabled then
+  previous_Handle = _G.Handle
+  previous_handle = _G.handle
+end
 
 local function emit_handler_error(code, message, meta)
-  return codec.error(code, message, meta)
+  return emit_response_json(encode_json(codec.error(code, message, meta)))
 end
 
 local function merged_global_handle(original, msg)
@@ -4199,16 +4453,18 @@ local function merged_global_handle(original, msg)
   return nil
 end
 
-_G.Handle = function(msg)
-  return merged_global_handle(previous_Handle, msg)
-end
-
-_G.handle = function(msg)
-  local original = previous_handle
-  if type(original) ~= "function" then
-    original = previous_Handle
+if eager_resolver_wrappers_enabled then
+  _G.Handle = function(msg)
+    return merged_global_handle(previous_Handle, msg)
   end
-  return merged_global_handle(original, msg)
+
+  _G.handle = function(msg)
+    local original = previous_handle
+    if type(original) ~= "function" then
+      original = previous_Handle
+    end
+    return merged_global_handle(original, msg)
+  end
 end
 
 -- Some runtime wrappers invoke `Handlers.handle(msg)` instead of global
@@ -4239,7 +4495,9 @@ local function ensure_handlers_handle_alias()
   end
 end
 
-ensure_handlers_handle_alias()
+if eager_resolver_wrappers_enabled then
+  ensure_handlers_handle_alias()
+end
 
 return {
   route = route,

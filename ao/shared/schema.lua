@@ -3,6 +3,7 @@
 -- uses that; otherwise falls back to the embedded validator below.
 
 local Schema = {}
+local shell = require "ao.shared.shell"
 local SCHEMA_MODE = os.getenv "SCHEMA_VALIDATOR" or "auto" -- auto|python|embedded
 
 -- Schemas embedded as Lua tables (converted from schemas/*.json)
@@ -319,8 +320,14 @@ end
 
 -- Python/jsonschema validator (optional). Returns nil if not usable.
 function Schema.validate_python(schema_name, value)
-  local has_py = os.execute 'python3 -c "import jsonschema" >/dev/null 2>&1'
-  if has_py ~= true and has_py ~= 0 then
+  if type(schema_name) ~= "string" or not schema_name:match "^[%w][%w_.-]*$" then
+    return nil, "invalid_schema_name"
+  end
+  local has_py, has_py_reason, has_py_code = shell.run(
+    { "python3", "-c", "import jsonschema" },
+    { quiet = true }
+  )
+  if not shell.succeeded(has_py, has_py_reason, has_py_code) then
     return nil, "python_jsonschema_missing"
   end
   local schema_path = "schemas/" .. schema_name .. ".schema.json"
@@ -374,27 +381,25 @@ function Schema.validate_python(schema_name, value)
   end
   jf:write(json_encode(value))
   jf:close()
-  local cmd = string.format(
-    [[python3 - <<'PY'
-import json,sys,jsonschema
-with open(%q) as f: schema=json.load(f)
-with open(%q) as f: inst=json.load(f)
+  local validator = [[import json,sys,jsonschema
+with open(sys.argv[1]) as f: schema=json.load(f)
+with open(sys.argv[2]) as f: inst=json.load(f)
 try:
  jsonschema.validate(inst, schema)
  sys.exit(0)
 except jsonschema.ValidationError:
- sys.exit(1)
-PY]],
-    schema_path,
-    tmp
+ sys.exit(1)]]
+  local ok, reason, code = shell.run(
+    { "python3", "-c", validator, schema_path, tmp },
+    { quiet = true }
   )
-  local ok = os.execute(cmd)
   os.remove(tmp)
-  if ok == 0 or ok == true then
+  local exit_code = shell.exit_code(ok, reason, code)
+  if exit_code == 0 then
     return true
   end
   -- If validation fails, treat as schema error; otherwise fallback
-  if ok == 256 or ok == false then
+  if exit_code == 1 then
     return false, { "python_validator_failed" }
   end
   return nil, "python_validator_unavailable"
